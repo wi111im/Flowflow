@@ -11,6 +11,11 @@ final class UnconstrainedLyricsPanel: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+struct PresetShadowOrigin {
+    let alignment: FloatingLyricsTextAlignment
+    let offset: CGSize
+}
+
 @MainActor @Observable final class ScreenCharacterMotion {
     var progress: Double
     var offset: CGSize
@@ -18,6 +23,7 @@ final class UnconstrainedLyricsPanel: NSPanel {
     var entering = true
     var rightFirst = false
     var centerFirst = false
+    var presetShadowOrigin: PresetShadowOrigin?
     init(progress: Double, offset: CGSize) { self.progress = progress; self.offset = offset }
 }
 
@@ -93,19 +99,20 @@ enum CharacterScreenTransition {
         UserDefaults.standard.removeObject(forKey: presetOffsetXKey)
         UserDefaults.standard.removeObject(forKey: presetOffsetYKey)
         refreshPresetFrames()
-        guard let panel,
+        guard let panel, let model,
               let target = cachedPresetFrames[preset], let projectedInk = cachedPresetInk[preset],
               let originalInk = DesktopFloatingLyricsInkHitView.inkBounds(in: panel.contentView, window: panel) else { return }
         let oldInk = panel.convertToScreen(originalInk)
         let offset = CGSize(width: oldInk.minX - projectedInk.minX,
                             height: projectedInk.minY - oldInk.minY)
+        let previousAlignment = model.settings.floatingLyrics.textAlignment
         switch preset.cell.0 {
-        case 0: model?.settings.floatingLyrics.textAlignment = .leading
-        case 2: model?.settings.floatingLyrics.textAlignment = .trailing
-        default: model?.settings.floatingLyrics.textAlignment = .center
+        case 0: model.settings.floatingLyrics.textAlignment = .leading
+        case 2: model.settings.floatingLyrics.textAlignment = .trailing
+        default: model.settings.floatingLyrics.textAlignment = .center
         }
         UserDefaults.standard.set(preset.rawValue, forKey: LyricsPositionPreset.selectionKey)
-        moveToPreset(target, animated: true, initialOffset: offset)
+        moveToPreset(target, animated: true, initialOffset: offset, previousAlignment: previousAlignment)
     }
 
     func nudgePosition(dx: CGFloat, dy: CGFloat) {
@@ -228,7 +235,8 @@ enum CharacterScreenTransition {
         DesktopFloatingLyricsFramePersistence.save(target, window: panel, clearPreset: false)
     }
 
-    private func moveToPreset(_ target: NSRect, animated: Bool, initialOffset: CGSize? = nil) {
+    private func moveToPreset(_ target: NSRect, animated: Bool, initialOffset: CGSize? = nil,
+                              previousAlignment: FloatingLyricsTextAlignment? = nil) {
         guard let panel, let hosting = hostingView, let normalContainer,
               animated, panel.isVisible, isVisible, !autoHidden,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
@@ -240,7 +248,8 @@ enum CharacterScreenTransition {
         generation += 1
         let token = generation
         transitionFrame = target
-        let offset = initialOffset ?? CGSize(width: original.minX - target.minX, height: target.minY - original.minY)
+        let windowOffset = CGSize(width: original.minX - target.minX, height: target.minY - original.minY)
+        let offset = initialOffset ?? windowOffset
         let order = CharacterScreenTransition.presetOrder(offsetX: offset.width)
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
@@ -251,7 +260,10 @@ enum CharacterScreenTransition {
             screenMotion.offset = offset
             screenMotion.progress = 0
             screenMotion.active = true
+            screenMotion.presetShadowOrigin = previousAlignment.map { PresetShadowOrigin(alignment: $0, offset: windowOffset) }
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         hosting.autoresizingMask = []
         panel.ignoresMouseEvents = true
         panel.setFrame(bounds, display: false)
@@ -259,6 +271,7 @@ enum CharacterScreenTransition {
                                width: target.width, height: target.height)
         hosting.layoutSubtreeIfNeeded()
         hosting.displayIfNeeded()
+        CATransaction.commit()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard self.generation == token else { return }
             withAnimation(.linear(duration: 0.8)) { self.screenMotion.progress = 1 }
@@ -270,7 +283,11 @@ enum CharacterScreenTransition {
             hosting.autoresizingMask = [.width, .height]
             self.transitionFrame = nil
             var cleanup = Transaction(animation: nil); cleanup.disablesAnimations = true
-            withTransaction(cleanup) { self.screenMotion.active = false; self.screenMotion.progress = 1 }
+            withTransaction(cleanup) {
+                self.screenMotion.active = false
+                self.screenMotion.progress = 1
+                self.screenMotion.presetShadowOrigin = nil
+            }
             DesktopFloatingLyricsFramePersistence.save(target, window: panel, clearPreset: false)
             self.refreshPresetFrames()
             if let pending = self.pendingPreset {
@@ -414,6 +431,7 @@ enum CharacterScreenTransition {
                 transitionFrame = nil
             }
             screenMotion.active = false; screenMotion.progress = 1
+            screenMotion.presetShadowOrigin = nil
             if entering { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
             completion(); return
         }
@@ -472,6 +490,7 @@ enum CharacterScreenTransition {
             withTransaction(cleanup) {
                 self.screenMotion.active = false
                 self.screenMotion.progress = 1
+                self.screenMotion.presetShadowOrigin = nil
             }
             hosting.layoutSubtreeIfNeeded()
             hosting.displayIfNeeded()

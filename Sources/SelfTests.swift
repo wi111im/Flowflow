@@ -413,6 +413,24 @@ import AppKit
         let instantLine = LyricLine(time: 7, text: "きゃ", syllables: [LyricSyllable(text: "きゃ", startTime: 7, endTime: 7)])
         precondition(LyricHighlightUnits.make(for: instantLine).allSatisfy { $0.start == 7 && $0.end == 7 })
         precondition(LyricHighlightUnits.make(for: fallback[0], japanese: true).isEmpty)
+        let mixedJapanese = LyricLine(time: 0, text: "未来へ Hello world", syllables: [
+            LyricSyllable(text: "未来へ Hel", startTime: 0, endTime: 5),
+            LyricSyllable(text: "lo world", startTime: 5, endTime: 8)
+        ])
+        let mixedJapaneseUnits = LyricHighlightUnits.make(for: mixedJapanese)
+        precondition(mixedJapaneseUnits.map(\.text) == ["未", "来", "へ", " ", "Hello", " ", "world"])
+        precondition(mixedJapaneseUnits[4].start == 4 && mixedJapaneseUnits[4].end == 6)
+        precondition(mixedJapaneseUnits[6].start == 7 && mixedJapaneseUnits[6].end == 8)
+        let englishInJapaneseSong = LyricLine(time: 0, text: "Don't stop", syllables: [
+            LyricSyllable(text: "Don", startTime: 0, endTime: 1),
+            LyricSyllable(text: "'t", startTime: 1, endTime: 2),
+            LyricSyllable(text: " ", startTime: 2, endTime: 2),
+            LyricSyllable(text: "stop", startTime: 2, endTime: 3)
+        ])
+        precondition(LyricHighlightUnits.make(for: englishInJapaneseSong, japanese: true).map(\.text) == ["Don't", " ", "stop"])
+        let mixedEstimate = LyricHighlightUnits.make(for: LyricLine(time: 0, text: "未来へ Hello world"), fallbackEnd: 5, estimate: true)
+        precondition(mixedEstimate.filter { $0.end > $0.start }.map(\.text) == ["未", "来", "へ", "Hello", "world"])
+        precondition(LyricHighlightUnits.untimedMotionUnits("カタカナ Don't stop-believing") == ["カ", "タ", "カ", "ナ", " ", "Don't", " ", "stop-believing"])
         print("PASS: Japanese character timing, multi-character spans and untimed fallback")
         precondition(LyricHighlightUnits.make(for: fallback[0]).isEmpty)
         let plainEnglish = LyricLine(time: 10, text: "Hello, world!")
@@ -555,8 +573,8 @@ import AppKit
         precondition(offsetStore.load(firstSong) == 0.6 && offsetStore.load(otherSong) == -1.2)
         offsetStore.save(0, for: firstSong)
         precondition(offsetStore.load(sameSongLater) == 0 && offsetStore.load(otherSong) == -1.2)
-        func offsetSample(_ title: String) -> RemoteSnapshot {
-            RemoteSnapshot(bundleIdentifier: "com.netease.163music", title: title, artist: "Test singer", album: "Test album", playing: false, elapsedTimeMicros: 0, durationMicros: 100_000_000, timestampEpochMicros: nil, playbackRate: 1)
+        func offsetSample(_ title: String, artist: String? = "Test singer", album: String? = "Test album") -> RemoteSnapshot {
+            RemoteSnapshot(bundleIdentifier: "com.netease.163music", title: title, artist: artist, album: album, playing: false, elapsedTimeMicros: 20_000_000, durationMicros: 100_000_000, timestampEpochMicros: nil, playbackRate: 1)
         }
         let offsetPlayer = ExternalPlayer(defaults: defaults, defaultAdvance: 0)
         offsetPlayer.accept(offsetSample("Track A"))
@@ -573,6 +591,52 @@ import AppKit
         restartedPlayer.offset = 0
         offsetPlayer.accept(offsetSample("Track B"))
         precondition(offsetPlayer.offset == 0)
+
+        let relaunchedPlayer = ExternalPlayer(defaults: defaults, defaultAdvance: 0)
+        relaunchedPlayer.accept(offsetSample("Track A", album: nil))
+        precondition(relaunchedPlayer.offset == 0.6 && relaunchedPlayer.estimatedProgress() == 20.6)
+        relaunchedPlayer.adjustOffset(by: -0.1)
+        relaunchedPlayer.accept(offsetSample("Track A", album: "  "))
+        precondition(relaunchedPlayer.offset == 0.5)
+        relaunchedPlayer.accept(offsetSample("Track A"))
+        precondition(relaunchedPlayer.offset == 0.5)
+        relaunchedPlayer.accept(offsetSample("Track A", album: "Live album"))
+        precondition(relaunchedPlayer.offset == 0)
+        relaunchedPlayer.adjustOffset(by: -0.1)
+        relaunchedPlayer.clear()
+        relaunchedPlayer.accept(offsetSample("Track A", album: nil))
+        precondition(relaunchedPlayer.offset == 0, "An incomplete sample cannot choose between two known recordings")
+        relaunchedPlayer.accept(offsetSample("Track A", album: "Live album"))
+        precondition(relaunchedPlayer.offset == -0.1)
+
+        relaunchedPlayer.accept(offsetSample("Track C", album: nil))
+        relaunchedPlayer.adjustOffset(by: 0.1)
+        let anotherLaunch = ExternalPlayer(defaults: defaults, defaultAdvance: 0)
+        anotherLaunch.accept(offsetSample("Track C"))
+        precondition(anotherLaunch.offset == 0.1, "An edit before the album arrives must survive a relaunch")
+        anotherLaunch.accept(offsetSample("Track C", artist: "Different singer"))
+        precondition(anotherLaunch.offset == 0)
+
+        let legacyOffset = #"["legacy track","test singer",""]"#
+        let exactOffset = #"["legacy track","test singer","test album"]"#
+        var storedOffsets = defaults.dictionary(forKey: SongOffsetStore.key) ?? [:]
+        storedOffsets[legacyOffset] = -0.4
+        storedOffsets[exactOffset] = 0.2
+        defaults.set(storedOffsets, forKey: SongOffsetStore.key)
+        anotherLaunch.accept(offsetSample("Legacy track"))
+        precondition(anotherLaunch.offset == 0.2)
+        anotherLaunch.offset = 0
+        let afterReset = ExternalPlayer(defaults: defaults, defaultAdvance: 0)
+        afterReset.accept(offsetSample("Legacy track"))
+        precondition(afterReset.offset == 0, "Resetting the exact recording must not reveal a legacy partial offset")
+
+        anotherLaunch.accept(offsetSample("Abu Dhabi", artist: "Mikolas", album: nil))
+        precondition(anotherLaunch.offset == 0.9)
+        anotherLaunch.offset = 0
+        anotherLaunch.accept(offsetSample("Abu Dhabi", artist: nil, album: "Abu Dhabi"))
+        precondition(anotherLaunch.offset == 0, "Zero is a saved override for a nonzero bundled default")
+        anotherLaunch.restoreDefaultOffsets()
+        precondition(anotherLaunch.offset == 0.9)
         precondition(!LyricGapPolicy.shouldShowDots(end: 10, next: 15, now: 14.9))
         precondition(!LyricGapPolicy.shouldShowDots(end: 10, next: 20, now: 15))
         precondition(LyricGapPolicy.shouldShowDots(end: 10, next: 20, now: 15.1))

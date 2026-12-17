@@ -40,25 +40,61 @@ struct SongOffsetStore {
               let offsets = try? PropertyListDecoder().decode([String: Double].self, from: data) else { return [:] }
         return offsets
     }()
-    private func identity(_ song: Song) -> String {
-        // Duration can arrive late or change between player samples.
+    private func storageKey(for song: Song, saved: [String: Any]) -> String {
+        // Keep the existing keys so manually adjusted offsets survive an update.
         let fields = [song.name, song.artist, song.albumName].map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
-        return String(data: try! JSONEncoder().encode(fields), encoding: .utf8)!
+        let exact = String(decoding: try! JSONEncoder().encode(fields), as: UTF8.self)
+        if saved[exact] != nil { return exact }
+
+        let keys = Set(saved.keys).union(Self.baseline.keys)
+        let recordings = keys.compactMap { key -> (key: String, fields: [String])? in
+            guard let storedFields = try? JSONDecoder().decode([String].self, from: Data(key.utf8)),
+                  storedFields.count == 3, storedFields[0] == fields[0] else { return nil }
+            return (key, storedFields)
+        }
+        let compatible = recordings.filter { Self.compatibleMetadata(fields, $0.fields) }
+        // An explicit user adjustment takes precedence over a bundled default,
+        // including when it was saved before complete metadata arrived.
+        let savedMatches = compatible.filter { saved[$0.key] != nil }
+        let matches = savedMatches.isEmpty ? compatible : savedMatches
+        guard matches.count == 1, let match = matches.first else { return exact }
+
+        // A partial key must not be used for a different known recording.
+        let hasConflictingRecording = recordings.contains { candidate in
+            candidate.key != match.key && !Self.compatibleMetadata(fields, candidate.fields)
+                && Self.compatibleMetadata(match.fields, candidate.fields)
+        }
+        return hasConflictingRecording ? exact : match.key
     }
+
+    private static func compatibleMetadata(_ lhs: [String], _ rhs: [String]) -> Bool {
+        let artistMatches = !lhs[1].isEmpty && lhs[1] == rhs[1]
+        let albumMatches = !lhs[2].isEmpty && lhs[2] == rhs[2]
+        return (artistMatches || lhs[1].isEmpty || rhs[1].isEmpty)
+            && (albumMatches || lhs[2].isEmpty || rhs[2].isEmpty)
+    }
+
     func load(_ song: Song) -> Double {
-        let id = identity(song)
-        let value = (defaults.dictionary(forKey: Self.key)?[id] as? NSNumber)?.doubleValue ?? Self.baseline[id] ?? 0
+        let saved = defaults.dictionary(forKey: Self.key) ?? [:]
+        let id = storageKey(for: song, saved: saved)
+        let value = (saved[id] as? NSNumber)?.doubleValue ?? Self.baseline[id] ?? 0
         return value.isFinite ? min(10, max(-10, value)) : 0
     }
     func reset() { defaults.removeObject(forKey: Self.key) }
     func save(_ value: Double, for song: Song) {
         guard value.isFinite else { return }
         var offsets = defaults.dictionary(forKey: Self.key) ?? [:]
-        let id = identity(song)
-        if abs(value - (Self.baseline[id] ?? 0)) < 0.0001 { offsets.removeValue(forKey: id) }
-        else { offsets[id] = min(10, max(-10, value)) }
+        let id = storageKey(for: song, saved: offsets)
+        let boundedValue = min(10, max(-10, value))
+        if abs(boundedValue - (Self.baseline[id] ?? 0)) < 0.0001 {
+            offsets.removeValue(forKey: id)
+            // Keep an explicit reset if removing the key would expose a fallback.
+            if storageKey(for: song, saved: offsets) != id { offsets[id] = boundedValue }
+        } else {
+            offsets[id] = boundedValue
+        }
         defaults.set(offsets, forKey: Self.key)
     }
 }

@@ -424,6 +424,7 @@ private struct NetEaseFavoriteButton: View {
     @AppStorage("animation.targetFPS") private var targetFPS = AnimationFrameRate.defaultValue
     @State private var favorite: Bool?
     @State private var displayedFavorite = false
+    @State private var isHovered = false
     @State private var busy = false
     @State private var message: String?
 
@@ -459,9 +460,13 @@ private struct NetEaseFavoriteButton: View {
                 Image(systemName: "star")
                     .foregroundStyle(color)
                     .opacity(displayedFavorite ? 0 : 1)
+                    .scaleEffect(isHovered ? 1.2 : 1)
+                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.52), value: isHovered)
                 Image(systemName: "star.fill")
                     .foregroundStyle(color)
                     .opacity(displayedFavorite ? 1 : 0)
+                    .scaleEffect(isHovered ? 1.2 : 1)
+                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.52), value: isHovered)
             }
             .font(.system(size: 18, weight: .medium))
             .id(songID)
@@ -470,6 +475,7 @@ private struct NetEaseFavoriteButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(ArtworkPressStyle())
+        .onHover { isHovered = $0 }
         .disabled(!supported || songID == nil || busy || (AXIsProcessTrusted() && favorite == nil))
         .opacity(supported ? 1 : 0.4)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: displayedFavorite)
@@ -556,8 +562,17 @@ private struct TrayMenu: View {
                 } label: {
                     ZStack {
                         Group {
-                            if let artwork { Image(nsImage: artwork).resizable().scaledToFill() }
-                            else { Image(systemName: "music.note").font(.system(size: 32)).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary) }
+                            if let artwork {
+                                Image(nsImage: artwork).resizable().scaledToFill()
+                            } else {
+                                Color(nsColor: .windowBackgroundColor)
+                                    .overlay { Rectangle().fill(.quaternary) }
+                                    .overlay {
+                                        Image(systemName: "music.note")
+                                            .font(.system(size: 32))
+                                            .foregroundStyle(.secondary)
+                                    }
+                            }
                         }
                         .frame(width: 96, height: 96)
                         .id(artworkRevision)
@@ -798,7 +813,7 @@ private struct PreferencesView: View {
                         positionNudge("arrow.down", label: "向下移动", dx: 0, dy: -1)
                         positionNudge("arrow.right", label: "向右移动", dx: 1, dy: 0)
                     }
-                }.help("每次移动 1 点；预设位置下的微调会随歌词变化保留。")
+                }.help("点按移动 1 点，按住连续移动。预设位置下的微调会随歌词变化保留。")
             }
             Section("歌词同步") {
                 Toggle("对于没有逐词/字歌词平均歌词时间显示逐词/字高亮", isOn: $prefs.estimateWordTiming)
@@ -875,7 +890,10 @@ private struct PreferencesView: View {
     private func positionNudge(_ symbol: String, label: String, dx: CGFloat, dy: CGFloat) -> some View {
         Button { FloatingLyricsWindowController.shared.nudgePosition(dx: dx, dy: dy) } label: {
             Image(systemName: symbol).frame(width: 20)
-        }.help(label).accessibilityLabel(label)
+        }
+        .buttonRepeatBehavior(.enabled)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     private func restoreDefaults() {

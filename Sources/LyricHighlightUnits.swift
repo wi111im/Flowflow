@@ -23,40 +23,23 @@ enum LyricHighlightUnits {
         guard !line.syllables.isEmpty, line.syllables.map(\.text).joined() == line.text else {
             return estimate ? estimatedUnits(for: line, end: fallbackEnd, japanese: japanese || containsJapaneseKana(line.text)) : []
         }
-        if japanese || containsJapaneseKana(line.text) {
-            return line.syllables.flatMap { syllable -> [LyricHighlightUnit] in
-                let characters = Array(syllable.text)
-                guard !characters.isEmpty else { return [] }
-                let duration = syllable.endTime - syllable.startTime
-                let step = duration.isFinite && duration > 0 ? duration / Double(characters.count) : 0
-                return characters.enumerated().map { index, character in
-                    let start = syllable.startTime + Double(index) * step
-                    let end = step > 0 && index == characters.count - 1 ? syllable.endTime : start + step
-                    return LyricHighlightUnit(text: String(character), start: start, end: end)
-                }
-            }
-        }
+        let splitJapanese = japanese || containsJapaneseKana(line.text)
         let timed = line.syllables.flatMap { syllable in
-            syllable.text.map { (character: $0, start: syllable.startTime, end: syllable.endTime) }
+            let parts = splitJapanese ? untimedMotionUnits(syllable.text, japanese: true) : [syllable.text]
+            let duration = syllable.endTime - syllable.startTime
+            let step = duration.isFinite && duration > 0 && !parts.isEmpty ? duration / Double(parts.count) : 0
+            return parts.enumerated().flatMap { index, part in
+                let start = splitJapanese ? syllable.startTime + Double(index) * step : syllable.startTime
+                let end = splitJapanese ? (step > 0 && index == parts.count - 1 ? syllable.endTime : start + step) : syllable.endTime
+                return part.map { (character: $0, start: start, end: end) }
+            }
         }
         var units = [LyricHighlightUnit]()
-        var index = 0
-        while index < timed.count {
-            let first = timed[index]
-            var endIndex = index + 1
-            if isWordCharacter(first.character) {
-                while endIndex < timed.count {
-                    let char = timed[endIndex].character
-                    if isWordCharacter(char) { endIndex += 1 }
-                    else if ["'", "’", "-"].contains(String(char)), endIndex + 1 < timed.count,
-                            isWordCharacter(timed[endIndex + 1].character) { endIndex += 1 }
-                    else { break }
-                }
-            }
-            let group = timed[index..<endIndex]
-            units.append(LyricHighlightUnit(text: String(group.map(\.character)),
+        let characters = timed.map(\.character)
+        for range in unitRanges(characters, japanese: splitJapanese) {
+            let group = timed[range]
+            units.append(LyricHighlightUnit(text: String(characters[range]),
                 start: group.map(\.start).min()!, end: group.map(\.end).max()!))
-            index = endIndex
         }
         return units
     }
@@ -66,7 +49,7 @@ enum LyricHighlightUnits {
     private static func estimatedUnits(for line: LyricLine, end: TimeInterval?, japanese: Bool) -> [LyricHighlightUnit] {
         guard line.time.isFinite else { return [] }
         guard let end, end.isFinite, end > line.time else { return [] }
-        let parts = japanese ? line.text.map(String.init) : estimatedTextUnits(line.text)
+        let parts = japanese ? untimedMotionUnits(line.text, japanese: true) : estimatedTextUnits(line.text)
         let meaningful = parts.map { part in
             part.unicodeScalars.contains { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }
         }
@@ -111,28 +94,39 @@ enum LyricHighlightUnits {
 
     // Split untimed lines for visual motion only; every unit keeps the same
     // line timestamp, so no artificial word-singing timings are introduced.
-    static func untimedMotionUnits(_ text: String) -> [String] {
+    static func untimedMotionUnits(_ text: String, japanese: Bool = false) -> [String] {
         let characters = Array(text)
-        var units = [String]()
+        return unitRanges(characters, japanese: japanese || containsJapaneseKana(text))
+            .map { String(characters[$0]) }
+    }
+
+    private static func unitRanges(_ characters: [Character], japanese: Bool) -> [Range<Int>] {
+        var units = [Range<Int>]()
         var index = 0
         while index < characters.count {
             var end = index + 1
-            if isWordCharacter(characters[index]) {
+            if isWordCharacter(characters[index], japanese: japanese) {
                 while end < characters.count {
                     let char = characters[end]
-                    if isWordCharacter(char) { end += 1 }
+                    if isWordCharacter(char, japanese: japanese) { end += 1 }
                     else if ["'", "’", "-"].contains(String(char)), end + 1 < characters.count,
-                            isWordCharacter(characters[end + 1]) { end += 1 }
+                            isWordCharacter(characters[end + 1], japanese: japanese) { end += 1 }
                     else { break }
                 }
             }
-            units.append(String(characters[index..<end]))
+            units.append(index..<end)
             index = end
         }
         return units
     }
 
-    private static func isWordCharacter(_ character: Character) -> Bool {
+    private static func isWordCharacter(_ character: Character, japanese: Bool) -> Bool {
+        if japanese {
+            if let ascii = character.asciiValue {
+                return (65...90).contains(ascii) || (97...122).contains(ascii) || (48...57).contains(ascii)
+            }
+            return String(character).range(of: #"\A(?:\p{Latin}\p{M}*|\p{Nd})\z"#, options: .regularExpression) != nil
+        }
         let isHan = character.unicodeScalars.contains { scalar in
             switch scalar.value {
             case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x323AF: return true

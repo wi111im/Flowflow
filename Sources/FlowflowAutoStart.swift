@@ -2,10 +2,21 @@ import AppKit
 import Foundation
 
 @MainActor enum FlowflowAutoStart {
+    static func registrationURL(for bundle: URL) -> URL? {
+        guard bundle.isFileURL else { return nil }
+        let app = bundle.standardizedFileURL.resolvingSymlinksInPath()
+        // Foundation can return either spelling of macOS's /private aliases.
+        let transientRoots = ["/Volumes", "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
+        let temporaryDirectory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        guard app.pathExtension == "app",
+              !transientRoots.contains(where: { app.path.hasPrefix($0 + "/") }),
+              !app.pathComponents.starts(with: temporaryDirectory.pathComponents) else { return nil }
+        return app
+    }
+
     static func install() {
-        let app = Bundle.main.bundleURL.standardizedFileURL
-        // Disk-image paths disappear on eject. Register only an installed copy.
-        guard !app.path.hasPrefix("/Volumes/"), app.pathExtension == "app" else { return }
+        // Previews and disk images disappear after use. Preserve the installed job.
+        guard let app = registrationURL(for: Bundle.main.bundleURL) else { return }
         let monitor = app.appendingPathComponent("Contents/MacOS/FlowflowMonitor")
         guard FileManager.default.isExecutableFile(atPath: monitor.path) else { return }
         let label = "local.flowflow.monitor"
