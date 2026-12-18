@@ -486,6 +486,16 @@ import AppKit
         precondition(middle > edge)
         precondition(CharacterScreenTransition.displacement(for: target, screens: [leftScreen, rightScreen], upward: true) < 0)
         print("PASS: alignment-aware character order and multi-display bounds")
+        let scrollLines = [LyricLine(time: 1, duration: 2, text: "First"),
+                           LyricLine(time: 12, duration: 2, text: "Second")]
+        precondition(!LyricGapPolicy.layoutChanged(from: 1.1, to: 2.8, in: scrollLines))
+        precondition(LyricGapPolicy.layoutChanged(from: 0, to: 1, in: scrollLines))
+        precondition(LyricGapPolicy.layoutChanged(from: 7.9, to: 8.1, in: scrollLines))
+        precondition(!LyricGapPolicy.layoutChanged(from: 8.1, to: 11.9, in: scrollLines))
+        precondition(LyricGapPolicy.layoutChanged(from: 11.9, to: 12, in: scrollLines))
+        precondition(LyricGapPolicy.layoutChanged(from: 12, to: 2, in: scrollLines))
+        precondition(LyricGapPolicy.layoutChanged(from: 14.1, to: 14.3, in: scrollLines))
+        print("PASS: lyric layout transitions, gap boundaries and backward seeking")
         let suiteName = "local.flowflow.frame-test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
