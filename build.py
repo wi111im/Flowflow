@@ -4,13 +4,23 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
-import os
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / 'work'
-APP = ROOT / 'Flowflow.app'
+OUTPUT_APP = ROOT / 'Flowflow.app'
+STAGE = Path(tempfile.mkdtemp(prefix='flowflow-build-'))
+APP = STAGE / 'Flowflow.app'
 RESOURCES = APP / 'Contents/Resources'
 MACOS = APP / 'Contents/MacOS'
+BUNDLE_ID = 'local.flowflow.desktop'
+SIGNING_CERTIFICATE = 'A3AAA1D08499EE402D53F2A3CE895AE9343A3245'
+SIGNING_REQUIREMENT = f'identifier "{BUNDLE_ID}" and certificate leaf = H"{SIGNING_CERTIFICATE.lower()}"'
+identity_listing = subprocess.run(['security', 'find-identity', '-v', '-p', 'codesigning'],
+                                  capture_output=True, text=True, check=True).stdout
+if SIGNING_CERTIFICATE not in identity_listing:
+    raise SystemExit('The original Flowflow Local Code Signing identity is unavailable. No update was built.')
+
 WORK.mkdir(exist_ok=True)
 if APP.exists():
     shutil.rmtree(APP)
@@ -38,30 +48,36 @@ subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-O', '-parse-as-libra
     *[str(x) for x in sorted((ROOT / 'Sources').glob('*.swift'))],
     '-o', str(MACOS / 'Flowflow')], check=True)
 subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos15.0', '-framework', 'AppKit', str(ROOT / 'Helper/Monitor.swift'), '-o', str(MACOS / 'FlowflowMonitor')], check=True)
+icon_info = STAGE / 'icon-info.plist'
+subprocess.run(['xcrun', 'actool', '--compile', str(RESOURCES), '--platform', 'macosx',
+    '--minimum-deployment-target', '15.0', '--app-icon', 'AppIcon',
+    '--output-partial-info-plist', str(icon_info), str(ROOT / 'AppIcon.icon')], check=True)
 (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+    **plistlib.loads(icon_info.read_bytes()),
     'CFBundleName': 'Flowflow', 'CFBundleDisplayName': 'Flowflow',
-    'CFBundleIdentifier': 'local.flowflow.desktop', 'CFBundleExecutable': 'Flowflow',
-    'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0.150',
-    'CFBundleVersion': '152', 'LSMinimumSystemVersion': '15.0',
+    'CFBundleIdentifier': BUNDLE_ID, 'CFBundleExecutable': 'Flowflow',
+    'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0.155',
+    'CFBundleVersion': '157', 'LSMinimumSystemVersion': '15.0',
     'LSUIElement': True, 'NSHighResolutionCapable': True,
     'CFBundleDevelopmentRegion': 'zh-Hans', 'CFBundleLocalizations': ['zh-Hans'],
     'NSHumanReadableCopyright': 'Includes MeloX (GPL-3.0) and MediaRemote Adapter (BSD-3-Clause).',
 }))
-identity_listing = subprocess.run(['security', 'find-identity', '-v', '-p', 'codesigning'],
-                                  capture_output=True, text=True, check=True).stdout
-local_identity = 'Flowflow Local Code Signing'
-signing_identity = os.environ.get('FLOWFLOW_SIGNING_IDENTITY') or (local_identity if f'"{local_identity}"' in identity_listing else '-')
-print(f'Code signing identity: {signing_identity}', flush=True)
+print('Code signing identity: Flowflow Local Code Signing', flush=True)
+verify_signature = ['codesign', '--verify', '--deep', '--strict', str(APP)]
 for attempt in range(3):
     for attribute in ['com.apple.FinderInfo', 'com.apple.ResourceFork', 'com.apple.fileprovider.fpfs#P']:
         subprocess.run(['xattr', '-rd', attribute, str(APP)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    signed = subprocess.run(['codesign', '--force', '--deep', '--sign', signing_identity, str(APP)])
+    signed = subprocess.run(['codesign', '--force', '--deep', '--sign', SIGNING_CERTIFICATE, str(APP)])
     if signed.returncode == 0:
-        verified = subprocess.run(['codesign', '--verify', '--deep', '--strict', str(APP)])
+        verified = subprocess.run(verify_signature)
         if verified.returncode == 0:
             break
 else:
     raise RuntimeError("App signature did not pass verification after attribute cleanup")
-subprocess.run(['codesign', '--verify', '--deep', '--strict', str(APP)], check=True)
+subprocess.run(['codesign', '--verify', '-R=' + SIGNING_REQUIREMENT, str(APP)], check=True)
 subprocess.run([str(MACOS / 'Flowflow'), '--self-test'], check=True)
-print(APP)
+if OUTPUT_APP.exists():
+    shutil.rmtree(OUTPUT_APP)
+subprocess.run(['ditto', '--norsrc', '--noextattr', '--noqtn', str(APP), str(OUTPUT_APP)], check=True)
+shutil.rmtree(STAGE)
+print(OUTPUT_APP)

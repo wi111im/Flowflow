@@ -163,12 +163,53 @@ import AppKit
         let right = LyricsPositionPreset.bottomRight.displacement(ink: ink, screen: screen, visible: usable, topLimit: 870, bottomInset: 12)
         precondition(ink.minX + left.x == -1421 && ink.minY + left.y == 12)
         precondition(ink.maxX + right.x == -19 && ink.minY + right.y == 12)
+        let middleLeft = LyricsPositionPreset.centerLeft.displacement(ink: ink, screen: screen, visible: usable, topLimit: 870, bottomInset: 12)
+        let middleRight = LyricsPositionPreset.centerRight.displacement(ink: ink, screen: screen, visible: usable, topLimit: 870, bottomInset: 12)
+        precondition(middleLeft.x == left.x && middleRight.x == right.x)
+        precondition(ink.midY + middleLeft.y == usable.midY && middleLeft.y == middleRight.y)
+        precondition(LyricsPositionPreset.allCases.count == 9)
+        for (time, speed) in [(0.39, 0.0), (0.4, 12), (1, 24), (2, 60), (3, 100), (5, 150), (10, 150)] {
+            precondition(PositionNudgeMotion.speed(at: time) == speed)
+        }
+        var motion = PositionNudgeMotion()
+        precondition(motion.advance(to: 0.39) == 0)
+        precondition(motion.advance(to: 0.4) == 1)
+        var total: CGFloat = 0
+        for tick in 25...360 {
+            let step = motion.advance(to: Double(tick) / 60)
+            precondition(step >= 0 && step <= 3)
+            if tick > 300 { total += step }
+        }
+        precondition(total == 150)
+        motion = PositionNudgeMotion()
+        precondition(motion.advance(to: 0.2) == 0)
+        print("PASS: middle side presets and smooth nudge acceleration")
         let expanded = NSRect(x: -500, y: 170, width: 400, height: 80)
         let moved = LyricsPositionPreset.bottomRight.displacement(ink: expanded, screen: screen, visible: usable, topLimit: 870, bottomInset: 12)
         precondition(expanded.maxX + moved.x == -19 && expanded.minY + moved.y == 12)
         let top = LyricsPositionPreset.topCenter.displacement(ink: ink, screen: screen, visible: usable, topLimit: 870, bottomInset: 12, topCenterInset: 42)
         precondition(ink.maxY + top.y == 858)
         print("PASS: lyric position presets anchor content across sizes")
+        let anchorFrame = NSRect(x: -800, y: 85, width: 600, height: 132)
+        for preset in LyricsPositionPreset.allCases {
+            let reference = preset.verticalReference(screen: screen, visible: usable)
+            let offset = anchorFrame.midY - reference - 7
+            for height: CGFloat in [26, 54, 26, 80, 26] {
+                let content = NSRect(x: anchorFrame.minX, y: anchorFrame.midY - height / 2, width: 300, height: height)
+                let origin = preset.restoredOriginY(frame: anchorFrame, screen: screen, visible: usable,
+                                                    centerOffset: offset, adjustment: 7)
+                precondition(origin == anchorFrame.minY && content.midY == origin + anchorFrame.height / 2)
+            }
+            let displaced = anchorFrame.offsetBy(dx: 0, dy: 17)
+            let corrected = preset.restoredOriginY(frame: displaced, screen: screen, visible: usable,
+                                                   centerOffset: offset, adjustment: 7)
+            precondition(corrected == anchorFrame.minY)
+            let newScreen = screen.offsetBy(dx: 0, dy: 240)
+            let newVisible = usable.offsetBy(dx: 0, dy: 240)
+            precondition(preset.restoredOriginY(frame: anchorFrame, screen: newScreen, visible: newVisible,
+                                               centerOffset: offset, adjustment: 7) == anchorFrame.minY + 240)
+        }
+        print("PASS: stable vertical anchors for single and multiple lyric rows")
         precondition(abs(WaitingDotsLayout.width(diameter: 18) - 77.4) < 0.001)
         precondition(WaitingDotsLayout.width(diameter: 36) == 2 * WaitingDotsLayout.width(diameter: 18))
         print("PASS: waiting dots reserve their full width at different sizes")

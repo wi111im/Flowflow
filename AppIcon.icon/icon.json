@@ -1,0 +1,88 @@
+{
+  "fill" : {
+    "automatic-gradient" : "extended-srgb:0.00000,0.53333,1.00000,1.00000"
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "hidden" : false,
+          "image-name" : "图标1228-1.svg",
+          "name" : "图标1228-1"
+        },
+        {
+          "blend-mode" : "plus-lighter",
+          "fill-specializations" : [
+            {
+              "value" : "automatic"
+            },
+            {
+              "appearance" : "dark",
+              "value" : "none"
+            }
+          ],
+          "glass" : false,
+          "hidden" : false,
+          "image-name" : "图标1228-2.svg",
+          "name" : "图标1228-2",
+          "opacity" : 0.7
+        },
+        {
+          "blend-mode" : "overlay",
+          "fill" : {
+            "linear-gradient" : [
+              "display-p3:0.00176,0.00795,0.00216,1.00000",
+              "display-p3:0.36719,0.80029,0.30566,1.00000"
+            ],
+            "orientation" : {
+              "start" : {
+                "x" : 0.5,
+                "y" : 0
+              },
+              "stop" : {
+                "x" : 0.5000000000000002,
+                "y" : 1.4415211031555228
+              }
+            }
+          },
+          "glass" : false,
+          "image-name" : "图标1228-3.svg",
+          "name" : "图标1228-3",
+          "position" : {
+            "scale" : 1.1,
+            "translation-in-points" : [
+              -2.630000000000109,
+              0
+            ]
+          }
+        },
+        {
+          "image-name" : "图标1228-3.svg",
+          "name" : "图标1228-3",
+          "position" : {
+            "scale" : 1.1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

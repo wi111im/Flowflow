@@ -320,8 +320,7 @@ struct DesktopFloatingLyricsWindow: View {
         content
             .frame(width: width)
             .padding(.horizontal, inset)
-            .padding(.top, menuPreview ? 8 : glowSafeInset(length: height, minimum: 32, fraction: 0.22))
-            .padding(.bottom, menuPreview ? 8 : glowSafeInset(length: height, minimum: 18, fraction: 0.22))
+            .padding(.vertical, menuPreview ? 8 : glowSafeInset(length: height, minimum: 25, fraction: 0.22))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
 

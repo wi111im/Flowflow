@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="_图层_1" data-name="图层_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" viewBox="0 0 1024 1024">
+  <!-- Generator: Adobe Illustrator 31.0.0, SVG Export Plug-In . SVG Version: 2.1.5 Build 84)  -->
+  <defs>
+    <style>
+      .st0 {
+        fill: url(#_未命名的渐变_308);
+        fill-rule: evenodd;
+      }
+    </style>
+    <linearGradient id="_未命名的渐变_308" data-name="未命名的渐变 308" x1="512" y1="1024" x2="512" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00ff01"/>
+      <stop offset=".04" stop-color="#00e300"/>
+      <stop offset=".13" stop-color="#00ab00"/>
+      <stop offset=".22" stop-color="#017f00"/>
+      <stop offset=".29" stop-color="#015f00"/>
+      <stop offset=".36" stop-color="#014b00"/>
+      <stop offset=".4" stop-color="#024500"/>
+      <stop offset=".52" stop-color="#013e00"/>
+      <stop offset=".68" stop-color="#012d00"/>
+      <stop offset=".87" stop-color="#001000"/>
+      <stop offset=".96" stop-color="#000"/>
+    </linearGradient>
+  </defs>
+  <path class="st0" d="M1024,1024H0V0h1024v1024Z"/>
+</svg>

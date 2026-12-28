@@ -80,6 +80,7 @@ enum CharacterScreenTransition {
     private let bottomInsetKey = "floatingLyrics.referenceBottomInset"
     private let topCenterInsetKey = "floatingLyrics.referenceTopCenterInsetV2"
     private let presetOffsetXKey = "floatingLyrics.presetOffsetX"
+    private let presetCenterKey = "floatingLyrics.presetCenterOffset"
     private let presetOffsetYKey = "floatingLyrics.presetOffsetY"
 
     func captureReferencePositionIfNeeded() {
@@ -96,10 +97,9 @@ enum CharacterScreenTransition {
 
     func applyPositionPreset(_ preset: LyricsPositionPreset) {
         if transitionFrame != nil { pendingPreset = preset; return }
-        UserDefaults.standard.removeObject(forKey: presetOffsetXKey)
-        UserDefaults.standard.removeObject(forKey: presetOffsetYKey)
         refreshPresetFrames()
         guard let panel, let model,
+              let screen = panel.screen ?? NSScreen.main,
               let target = cachedPresetFrames[preset], let projectedInk = cachedPresetInk[preset],
               let originalInk = DesktopFloatingLyricsInkHitView.inkBounds(in: panel.contentView, window: panel) else { return }
         let oldInk = panel.convertToScreen(originalInk)
@@ -111,7 +111,12 @@ enum CharacterScreenTransition {
         case 2: model.settings.floatingLyrics.textAlignment = .trailing
         default: model.settings.floatingLyrics.textAlignment = .center
         }
-        UserDefaults.standard.set(preset.rawValue, forKey: LyricsPositionPreset.selectionKey)
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: presetOffsetXKey)
+        defaults.removeObject(forKey: presetOffsetYKey)
+        let reference = preset.verticalReference(screen: screen.frame, visible: screen.visibleFrame)
+        defaults.set(Double(target.midY - reference), forKey: presetCenterKey)
+        defaults.set(preset.rawValue, forKey: LyricsPositionPreset.selectionKey)
         moveToPreset(target, animated: true, initialOffset: offset, previousAlignment: previousAlignment)
     }
 
@@ -147,7 +152,7 @@ enum CharacterScreenTransition {
             // Measure only after its final frame has been restored.
             guard self.transitionFrame == nil else { return }
             self.captureReferencePositionIfNeeded()
-            self.refreshPresetFrames()
+            self.refreshPresetFrames(restoring: true)
             self.repositionSelectedPreset()
             self.keepCustomPositionVisible()
         }
@@ -155,7 +160,7 @@ enum CharacterScreenTransition {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
     }
 
-    private func refreshPresetFrames() {
+    private func refreshPresetFrames(restoring: Bool = false) {
         // Never apply a target calculated for an earlier line or screen when
         // there is currently no measurable lyric content (for example, dots).
         cachedPresetFrames.removeAll()
@@ -186,11 +191,21 @@ enum CharacterScreenTransition {
                     bottomInset: CGFloat(bottomInset), topCenterInset: CGFloat(topInset) - 5)
                 target.origin.x += delta.x; target.origin.y += delta.y
             }
-            if preset.rawValue == UserDefaults.standard.string(forKey: LyricsPositionPreset.selectionKey) {
-                target.origin.x += CGFloat(UserDefaults.standard.double(forKey: presetOffsetXKey))
-                target.origin.y += CGFloat(UserDefaults.standard.double(forKey: presetOffsetYKey))
-            }
-            if preset.rawValue == UserDefaults.standard.string(forKey: LyricsPositionPreset.selectionKey) {
+            let defaults = UserDefaults.standard
+            if restoring && preset.rawValue == defaults.string(forKey: LyricsPositionPreset.selectionKey) {
+                target.origin.x += CGFloat(defaults.double(forKey: presetOffsetXKey))
+                let adjustment = CGFloat(defaults.double(forKey: presetOffsetYKey))
+                let reference = preset.verticalReference(screen: screen.frame, visible: screen.visibleFrame)
+                let centerOffset: CGFloat
+                if let saved = defaults.object(forKey: presetCenterKey) as? NSNumber {
+                    centerOffset = CGFloat(saved.doubleValue)
+                } else {
+                    // Existing installations already saved the adjusted frame.
+                    centerOffset = frame.midY - reference - adjustment
+                    defaults.set(Double(centerOffset), forKey: presetCenterKey)
+                }
+                target.origin.y = preset.restoredOriginY(frame: frame, screen: screen.frame,
+                    visible: screen.visibleFrame, centerOffset: centerOffset, adjustment: adjustment)
                 let actualTargetInk = currentInk.offsetBy(dx: target.minX - frame.minX, dy: target.minY - frame.minY)
                 target.origin.x += DesktopFloatingLyricsWindowMetrics.horizontalCorrection(for: actualTargetInk, in: screen.visibleFrame)
             }
@@ -317,7 +332,8 @@ enum CharacterScreenTransition {
         frame.size.width += extra
         if UserDefaults.standard.string(forKey: LyricsPositionPreset.selectionKey) == nil,
            let screen = panel.screen ?? NSScreen.main {
-            frame = DesktopFloatingLyricsWindowMetrics.contained(frame, in: screen.visibleFrame)
+            // A wider line may need horizontal clearance. Keep the panel's vertical anchor.
+            frame.origin.x = DesktopFloatingLyricsWindowMetrics.contained(frame, in: screen.visibleFrame).minX
         }
         panel.setFrame(frame, display: true)
         updateTravelDistance(for: panel)

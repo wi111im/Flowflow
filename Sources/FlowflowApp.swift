@@ -50,6 +50,22 @@ enum AnimationFrameRate {
         FloatingLyricsWindowController.shared.model = model
     }
 
+    private static let menuIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 18))
+        for name in ["MenuQuotes", "MenuQuotes@2x"] {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+                  let data = try? Data(contentsOf: url),
+                  let bitmap = NSBitmapImageRep(data: data) else { continue }
+            bitmap.size = image.size
+            image.addRepresentation(bitmap)
+        }
+        if image.representations.isEmpty {
+            return NSImage(systemSymbolName: "quote.opening", accessibilityDescription: "Flowflow")!
+        }
+        image.isTemplate = true
+        return image
+    }()
+
     var body: some Scene {
         Window("Flowflow 设置", id: "settings") {
             PreferencesView(model: model)
@@ -69,8 +85,12 @@ enum AnimationFrameRate {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 
-        MenuBarExtra("Flowflow", systemImage: "text.bubble.fill") {
+        MenuBarExtra {
             TrayMenu(model: model)
+        } label: {
+            Image(nsImage: Self.menuIcon)
+                .renderingMode(.template)
+                .accessibilityLabel("Flowflow")
         }
         .menuBarExtraStyle(.window)
     }
@@ -568,8 +588,8 @@ private struct TrayMenu: View {
                                 Color(nsColor: .windowBackgroundColor)
                                     .overlay { Rectangle().fill(.quaternary) }
                                     .overlay {
-                                        Image(systemName: "music.note")
-                                            .font(.system(size: 32))
+                                        FlowflowQuotes()
+                                            .frame(width: 32, height: 32)
                                             .foregroundStyle(.secondary)
                                     }
                             }
@@ -813,7 +833,7 @@ private struct PreferencesView: View {
                         positionNudge("arrow.down", label: "向下移动", dx: 0, dy: -1)
                         positionNudge("arrow.right", label: "向右移动", dx: 1, dy: 0)
                     }
-                }.help("点按移动 1 点，按住连续移动。预设位置下的微调会随歌词变化保留。")
+                }.help("点按移动 1 点。按住 0.4 秒后开始连续移动，逐渐加速，5 秒后保持每秒 150 点。松开即停。预设位置下的微调会随歌词变化保留。")
             }
             Section("歌词同步") {
                 Toggle("对于没有逐词/字歌词平均歌词时间显示逐词/字高亮", isOn: $prefs.estimateWordTiming)
@@ -888,12 +908,7 @@ private struct PreferencesView: View {
     }
 
     private func positionNudge(_ symbol: String, label: String, dx: CGFloat, dy: CGFloat) -> some View {
-        Button { FloatingLyricsWindowController.shared.nudgePosition(dx: dx, dy: dy) } label: {
-            Image(systemName: symbol).frame(width: 20)
-        }
-        .buttonRepeatBehavior(.enabled)
-        .help(label)
-        .accessibilityLabel(label)
+        PositionNudgeButton(symbol: symbol, label: label, dx: dx, dy: dy)
     }
 
     private func restoreDefaults() {
@@ -1120,5 +1135,132 @@ private struct LyricsSearchView: View {
             applyingID = nil
             message = "已匹配《\(candidate.name)》，下次播放会自动使用"
         }
+    }
+}
+
+
+private struct PositionNudgeButton: View {
+    let symbol: String
+    let label: String
+    let dx: CGFloat
+    let dy: CGFloat
+    @State private var pressedAt: TimeInterval?
+    @State private var didRepeat = false
+
+    var body: some View {
+        Button {
+            if !didRepeat { move(1) }
+            didRepeat = false
+        } label: {
+            Image(systemName: symbol).frame(width: 20)
+        }
+        .buttonStyle(TrackingStyle(pressedAt: $pressedAt))
+        .buttonRepeatBehavior(.disabled)
+        .task(id: pressedAt) {
+            guard let start = pressedAt else { return }
+            didRepeat = false
+            var motion = PositionNudgeMotion()
+            while !Task.isCancelled && pressedAt == start {
+                do {
+                    try await Task.sleep(for: .seconds(1.0 / 60))
+                } catch { return }
+                guard !Task.isCancelled, pressedAt == start else { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let distance = motion.advance(to: elapsed)
+                if distance > 0 {
+                    didRepeat = true
+                    move(distance)
+                }
+            }
+        }
+        .help(label)
+        .accessibilityLabel(label)
+        .onDisappear { pressedAt = nil }
+    }
+
+    private func move(_ distance: CGFloat) {
+        FloatingLyricsWindowController.shared.nudgePosition(dx: dx * distance, dy: dy * distance)
+    }
+
+    private struct TrackingStyle: ButtonStyle {
+        @Binding var pressedAt: TimeInterval?
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                .opacity(configuration.isPressed ? 0.6 : 1)
+                .onChange(of: configuration.isPressed) { _, pressed in
+                    pressedAt = pressed ? ProcessInfo.processInfo.systemUptime : nil
+                }
+        }
+    }
+}
+
+struct PositionNudgeMotion {
+    private static let knots: [(time: TimeInterval, speed: Double)] = [
+        (0.4, 12), (1, 24), (2, 60), (3, 100), (5, 150)
+    ]
+    private var lastTime = 0.4
+    private var remainder = 0.0
+    private var started = false
+
+    static func speed(at time: TimeInterval) -> Double {
+        guard time >= knots[0].time else { return 0 }
+        for (a, b) in zip(knots, knots.dropFirst()) where time < b.time {
+            let fraction = (time - a.time) / (b.time - a.time)
+            return a.speed + (b.speed - a.speed) * fraction
+        }
+        return knots.last!.speed
+    }
+
+    mutating func advance(to time: TimeInterval) -> CGFloat {
+        guard time >= lastTime else { return 0 }
+        // Integrate velocity using elapsed time, limiting catch-up after a stalled UI frame.
+        let start = max(lastTime, time - 0.05)
+        remainder += (Self.speed(at: start) + Self.speed(at: time)) * (time - start) / 2
+        lastTime = time
+        let whole = remainder.rounded(.down)
+        remainder -= whole
+        let first = started ? 0.0 : 1.0
+        started = true
+        return CGFloat(whole + first)
+    }
+}
+
+
+// Original Bézier contours from 图标1228-4.svg.
+struct FlowflowQuotes: Shape {
+    private static let outline: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x:749.18,y:159.54))
+        path.addCurve(to: CGPoint(x:753.82,y:173.2), control1: CGPoint(x:759.12,y:159.54), control2: CGPoint(x:762.43,y:167.05))
+        path.addCurve(to: CGPoint(x:641.2,y:339.84), control1: CGPoint(x:690.22,y:216.22), control2: CGPoint(x:642.52,y:285.89))
+        path.addCurve(to: CGPoint(x:710.1,y:326.86), control1: CGPoint(x:663.72,y:330.96), control2: CGPoint(x:687.57,y:326.18))
+        path.addCurve(to: CGPoint(x:862.47,y:472.34), control1: CGPoint(x:796.88,y:327.55), control2: CGPoint(x:862.47,y:386.28))
+        path.addCurve(to: CGPoint(x:696.19,y:626.69), control1: CGPoint(x:862.47,y:565.9), control2: CGPoint(x:789.59,y:626.69))
+        path.addCurve(to: CGPoint(x:509.37,y:425.21), control1: CGPoint(x:587.54,y:626.69), control2: CGPoint(x:509.37,y:545.41))
+        path.addCurve(to: CGPoint(x:749.18,y:159.54), control1: CGPoint(x:509.37,y:289.3), control2: CGPoint(x:625.3,y:169.1))
+        path.closeSubpath()
+        path.move(to: CGPoint(x:396.08,y:393.11))
+        path.addCurve(to: CGPoint(x:400.72,y:406.77), control1: CGPoint(x:406.02,y:393.11), control2: CGPoint(x:409.33,y:400.63))
+        path.addCurve(to: CGPoint(x:288.1,y:573.42), control1: CGPoint(x:337.12,y:449.8), control2: CGPoint(x:289.42,y:519.46))
+        path.addCurve(to: CGPoint(x:357.0,y:560.44), control1: CGPoint(x:310.62,y:564.54), control2: CGPoint(x:334.47,y:559.76))
+        path.addCurve(to: CGPoint(x:509.37,y:705.91), control1: CGPoint(x:443.78,y:561.12), control2: CGPoint(x:509.37,y:619.86))
+        path.addCurve(to: CGPoint(x:343.08,y:860.26), control1: CGPoint(x:509.37,y:799.48), control2: CGPoint(x:436.49,y:860.26))
+        path.addCurve(to: CGPoint(x:156.27,y:658.79), control1: CGPoint(x:234.44,y:860.26), control2: CGPoint(x:156.27,y:778.99))
+        path.addCurve(to: CGPoint(x:396.08,y:393.11), control1: CGPoint(x:156.27,y:522.88), control2: CGPoint(x:272.2,y:402.67))
+        path.closeSubpath()
+        return path
+    }()
+
+    func path(in rect: CGRect) -> Path {
+        let bounds = Self.outline.boundingBoxOfPath
+        let scale = min(rect.width / bounds.width, rect.height / bounds.height)
+        let transform = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+            .scaledBy(x: scale, y: scale)
+            .translatedBy(x: -bounds.midX, y: -bounds.midY)
+        return Path(Self.outline).applying(transform)
     }
 }
