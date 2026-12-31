@@ -27,20 +27,51 @@ enum ArtworkLyricColor {
         return (r * factor, g * factor, b * factor)
     }
 
-    static func adaptiveTextColor(_ color: Color, dark: Bool) -> Color {
+    static func adaptiveRGB(_ color: Color, dark: Bool) -> (Double, Double, Double) {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         var resolved: NSColor?
         appearance.performAsCurrentDrawingAppearance { resolved = NSColor(color).usingColorSpace(.sRGB) }
-        guard let resolved else { return dark ? .white : .black }
-        let rgb = adaptiveText((resolved.redComponent, resolved.greenComponent, resolved.blueComponent), dark: dark)
+        guard let resolved else { return dark ? (1, 1, 1) : (0, 0, 0) }
+        return adaptiveText((resolved.redComponent, resolved.greenComponent, resolved.blueComponent), dark: dark)
+    }
+
+    static func adaptiveTextColor(_ color: Color, dark: Bool) -> Color {
+        let rgb = adaptiveRGB(color, dark: dark)
         return Color(red: rgb.0, green: rgb.1, blue: rgb.2)
     }
+    private actor ArtworkCache {
+        private var recent: (song: Song, data: Data)?
+        private var pending: (song: Song, task: Task<Data?, Never>)?
+
+        func load(_ song: Song) async -> Data? {
+            if recent?.song == song { return recent?.data }
+            if let pending, pending.song == song { return await pending.task.value }
+            let task = Task { await fetchArtwork(for: song) }
+            pending = (song, task)
+            let data = await task.value
+            if pending?.song == song {
+                pending = nil
+                if let data { recent = (song, data) }
+            }
+            return data
+        }
+    }
+
+    private static let cache = ArtworkCache()
+
     static func load(for song: Song) async -> (Double, Double, Double)? {
-        guard let data = await loadArtwork(for: song), let image = NSImage(data: data) else { return nil }
-        return dominantColor(image)
+        guard let data = await loadArtwork(for: song) else { return nil }
+        return await Task.detached(priority: .utility) {
+            guard let image = NSImage(data: data) else { return nil }
+            return dominantColor(image)
+        }.value
     }
 
     static func loadArtwork(for song: Song) async -> Data? {
+        await cache.load(song)
+    }
+
+    private static func fetchArtwork(for song: Song) async -> Data? {
         guard let resources = Bundle.main.resourceURL else { return nil }
         let script = resources.appendingPathComponent("mediaremote-adapter.pl").path
         let framework = resources.appendingPathComponent("MediaRemoteAdapter.framework").path
@@ -67,14 +98,16 @@ enum ArtworkLyricColor {
 
     static func dominantColor(_ image: NSImage) -> (Double, Double, Double)? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let width = cg.width, height = cg.height
-        guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+        guard cg.width > 0, cg.height > 0, cg.width <= 4096, cg.height <= 4096 else { return nil }
+        let scale = min(1, 384.0 / Double(max(cg.width, cg.height)))
+        let width = max(1, Int(Double(cg.width) * scale))
+        let height = max(1, Int(Double(cg.height) * scale))
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.interpolationQuality = .none
+        context.interpolationQuality = scale < 1 ? .low : .none
         context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let color = representativeColor(pixels) else { return nil }
         return makeVisible(color)

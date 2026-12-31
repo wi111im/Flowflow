@@ -25,8 +25,6 @@ struct Song: Equatable, Sendable {
     let artist: String
     let albumName: String
     let duration: Double
-    var album: Album? { nil }
-    struct Album { let artworkURL: URL? }
 }
 
 enum PlaybackSampleOrigin: String, Sendable { case stream, probe }
@@ -146,8 +144,9 @@ struct SongOffsetStore {
         let sameIdentity = previous?.name == title && previous?.artist == artist && previous?.albumName == album
         let reportedDuration = (snapshot.durationMicros ?? 0) / 1_000_000
         let duration = reportedDuration.isFinite && reportedDuration > 0 ? reportedDuration : (sameIdentity ? previous?.duration ?? 0 : 0)
-        currentSong = Song(id: "\(title)|\(artist)|\(album)|\(Int(duration))",
-                           name: title, artist: artist, albumName: album, duration: duration)
+        let song = Song(id: "\(title)|\(artist)|\(album)|\(Int(duration))",
+                        name: title, artist: artist, albumName: album, duration: duration)
+        if previous != song { currentSong = song }
         let sameSong = previous?.id == currentSong?.id
         if !sameIdentity, let song = currentSong {
             loadingOffset = true
@@ -214,7 +213,6 @@ struct SongOffsetStore {
 
     func adjustOffset(by delta: Double) {
         offset = min(10, max(-10, ((offset + delta) * 10).rounded() / 10))
-        tick()
     }
 
     func estimatedProgress() -> Double {

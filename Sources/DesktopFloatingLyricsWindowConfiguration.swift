@@ -41,14 +41,20 @@ enum DesktopFloatingLyricsWindowMetrics {
 }
 
 private final class DesktopFloatingLyricsWindowConfigurationView: NSView {
-    var controlsEnabled = true
+    var controlsEnabled = true {
+        didSet { if oldValue != controlsEnabled { updatePointerTimer() } }
+    }
     var onHoverChange: ((Bool) -> Void)?
     private var hovering = false
     private var pointerTimer: Timer?
     deinit { pointerTimer?.invalidate() }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { pointerTimer?.invalidate(); pointerTimer = nil }
+        updatePointerTimer()
+        checkPointer()
+    }
+    private func updatePointerTimer() {
+        if window == nil || !controlsEnabled { pointerTimer?.invalidate(); pointerTimer = nil }
         else if pointerTimer == nil {
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.checkPointer() }
@@ -57,10 +63,15 @@ private final class DesktopFloatingLyricsWindowConfigurationView: NSView {
             pointerTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         }
-        checkPointer()
     }
     func checkPointer() {
         guard let window else { return }
+        if !controlsEnabled {
+            if hovering { hovering = false; onHoverChange?(false) }
+            window.ignoresMouseEvents = true
+            window.acceptsMouseMovedEvents = false
+            return
+        }
         // Do not interrupt a drag when the pointer moves off the text.
         guard NSEvent.pressedMouseButtons == 0 else { return }
         let pointer = NSEvent.mouseLocation
@@ -86,7 +97,6 @@ private final class DesktopFloatingLyricsWindowConfigurationView: NSView {
         // Only called by explicit user drag, resize or the reset-position button.
         if clearPreset { UserDefaults.standard.removeObject(forKey: LyricsPositionPreset.selectionKey) }
         UserDefaults.standard.set(NSStringFromRect(frame), forKey: key)
-        FloatingLyricsWindowController.shared.updateTravelDistance(for: window)
     }
     static func savedFrame(defaults: UserDefaults = .standard) -> NSRect? {
         guard let text = defaults.string(forKey: key) else { return nil }

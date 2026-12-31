@@ -27,15 +27,28 @@ import Foundation
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(fromPropertyList: payload, format: .xml, options: 0)
-            try data.write(to: plist, options: .atomic)
             let domain = "gui/\(getuid())"
-            func launchctl(_ arguments: [String]) {
-                let task = Process(); task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                task.arguments = arguments; task.standardOutput = FileHandle.nullDevice; task.standardError = FileHandle.nullDevice
-                if (try? task.run()) != nil { task.waitUntilExit() }
+            func launchctl(_ arguments: [String]) -> Bool {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                task.arguments = arguments
+                task.standardOutput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                guard (try? task.run()) != nil else { return false }
+                task.waitUntilExit()
+                return task.terminationStatus == 0
             }
-            launchctl(["bootout", domain + "/" + label])
-            launchctl(["bootstrap", domain, plist.path])
+            if let current = try? Data(contentsOf: plist),
+               let existing = try? PropertyListSerialization.propertyList(from: current, format: nil) as? NSDictionary,
+               existing.isEqual(to: payload) {
+                if !launchctl(["print", domain + "/" + label]) {
+                    _ = launchctl(["bootstrap", domain, plist.path])
+                }
+                return
+            }
+            try data.write(to: plist, options: .atomic)
+            _ = launchctl(["bootout", domain + "/" + label])
+            _ = launchctl(["bootstrap", domain, plist.path])
         } catch { NSLog("Flowflow automatic launch setup failed: %@", error.localizedDescription) }
     }
 }

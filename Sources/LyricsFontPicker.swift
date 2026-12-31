@@ -25,17 +25,7 @@ struct LyricsFontPicker: NSViewRepresentable {
     func updateNSView(_ button: HoverFontPopUpButton, context: Context) {
         context.coordinator.parent = self
         guard !button.isMenuTracking else { return }
-        let values = [""] + families
-        if button.families != values {
-            button.families = values
-            button.removeAllItems()
-            for family in values {
-                button.addItem(withTitle: family.isEmpty ? "系统默认" : LyricsFontFamily.displayName(family))
-                button.lastItem?.representedObject = family
-            }
-        }
-        let selectedIndex = values.firstIndex(of: selection) ?? 0
-        if button.indexOfSelectedItem != selectedIndex { button.selectItem(at: selectedIndex) }
+        button.updateFamilies(families, selection: selection)
     }
 
     @MainActor final class Coordinator: NSObject, NSMenuDelegate {
@@ -48,6 +38,10 @@ struct LyricsFontPicker: NSViewRepresentable {
         @objc func choose(_ sender: NSPopUpButton) {
             committed = true
             if let family = sender.selectedItem?.representedObject as? String { parent.selection = family }
+        }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            button?.prepareMenu()
         }
 
         func menuWillOpen(_ menu: NSMenu) {
@@ -72,16 +66,54 @@ struct LyricsFontPicker: NSViewRepresentable {
 }
 
 final class HoverFontPopUpButton: NSPopUpButton {
-    var families = [String]()
+    private var families = [String]()
+    private var menuPrepared = false
+    private var selectedFamily = ""
     // Native menu tracking handles arrows itself; its delegate publishes previews.
     var isMenuTracking = false
     private var hoverTrackingArea: NSTrackingArea?
     private weak var previousFirstResponder: NSResponder?
     override var acceptsFirstResponder: Bool { true }
 
+    func updateFamilies(_ available: [String], selection: String) {
+        if families != available {
+            families = available
+            menuPrepared = false
+            removeAllItems()
+        }
+        selectedFamily = selection
+        if menuPrepared {
+            let index = (families.firstIndex(of: selection) ?? -1) + 1
+            if indexOfSelectedItem != index { selectItem(at: index) }
+        } else if selectedItem?.representedObject as? String != selection {
+            removeAllItems()
+            addFamily(selection)
+            selectItem(at: 0)
+        }
+    }
+
+    private func addFamily(_ family: String) {
+        addItem(withTitle: family.isEmpty ? "系统默认" : LyricsFontFamily.displayName(family))
+        lastItem?.representedObject = family
+    }
+
+    func prepareMenu() {
+        guard !menuPrepared else { return }
+        menuPrepared = true
+        removeAllItems()
+        addFamily("")
+        for family in families { addFamily(family) }
+        selectItem(at: (families.firstIndex(of: selectedFamily) ?? -1) + 1)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        prepareMenu()
+        super.mouseDown(with: event)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        guard hoverTrackingArea == nil else { return }
         let area = NSTrackingArea(rect: .zero,
             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(area)
@@ -104,6 +136,7 @@ final class HoverFontPopUpButton: NSPopUpButton {
     override func keyDown(with event: NSEvent) {
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               event.keyCode == 125 || event.keyCode == 126 else { super.keyDown(with: event); return }
+        prepareMenu()
         let direction = event.keyCode == 125 ? 1 : -1
         let next = min(numberOfItems - 1, max(0, indexOfSelectedItem + direction))
         guard next >= 0, next != indexOfSelectedItem else { return }

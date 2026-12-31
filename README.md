@@ -4,7 +4,7 @@ Flowflow 是 macOS 上的悬浮歌词工具。它读取网易云音乐、QQ 音�
 
 本项目为非官方项目，与上述播放器及其运营方没有隶属或授权关系。
 
-[下载 Flowflow 1.0.155（Apple Silicon，macOS 15 或更高版本）](https://github.com/wi111im/Flowflow/raw/refs/heads/main/downloads/Flowflow-1.0.155-macOS-arm64.zip) · [更新日志](RELEASE_NOTES.md)
+[下载 Flowflow 1.1.291（Apple Silicon，macOS 15 或更高版本）](https://github.com/wi111im/Flowflow/raw/refs/heads/main/downloads/Flowflow-1.1.291-macOS-arm64.zip) · [更新日志](RELEASE_NOTES.md)
 
 ## 界面截图
 
@@ -25,6 +25,8 @@ Flowflow 是 macOS 上的悬浮歌词工具。它读取网易云音乐、QQ 音�
 - 显示当前歌词、下一句和翻译，并支持逐字高亮、轻微漂浮与发光效果。
 - 调整字体、字号、字重、颜色、透明度、位置和歌词时间；支持搜索和手动匹配歌词。
 - 通过悬浮歌词和状态栏进行播放控制，并跟随支持的播放器启动或退出。
+- 状态栏播放器可以拖到桌面上独立使用，滚动调整歌词区高度，当前句始终显示在歌词区顶部。
+- 歌词可以随鼓点闪动，播放器底部可以显示「极光」或「曲线」频谱。省资源模式下也能保留歌词同步和高亮。
 - **部分歌曲延迟自修改**：应用包含一份预设的歌曲歌词时间偏移表，具体条目见 `Resources/DefaultSongOffsets.plist`；也可在应用内针对歌曲自行调整。
 
 ## 运行与构建

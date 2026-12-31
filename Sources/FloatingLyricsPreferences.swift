@@ -10,7 +10,7 @@ final class FloatingLyricsPreferences {
     static let defaultGlowIntensity = 4.579151459854015
     static let defaultGlowRadius = 25.76665145985401
     static let textOpacityRange = 0.05...1.0
-    static let lineSpacingRange = 2.0...18.0
+    static let lineSpacingRange = -8.0...18.0
     static let backgroundOpacityRange = 0.2...1.0
     static let backgroundBlurRange = 8.0...40.0
     static let cornerRadiusRange = 0.0...28.0
@@ -75,6 +75,9 @@ final class FloatingLyricsPreferences {
             defaults.set(fontScale, forKey: Key.fontScale)
         }
     }
+
+    var alignmentOrigin: FloatingLyricsTextAlignment?
+    var alignmentProgress = 1.0
 
     var textAlignment: FloatingLyricsTextAlignment {
         didSet {

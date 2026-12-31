@@ -3,6 +3,7 @@
 from pathlib import Path
 import plistlib
 import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -43,21 +44,30 @@ shutil.copy2(adapter / 'bin/mediaremote-adapter.pl', RESOURCES)
 shutil.copy2(adapter / 'LICENSE', RESOURCES / 'LICENSE-mediaremote-adapter.txt')
 shutil.copy2(ROOT / 'LICENSE', RESOURCES / 'LICENSE-GPL-3.0.txt')
 shutil.copytree(ROOT / 'Resources', RESOURCES, dirs_exist_ok=True)
-subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-O', '-parse-as-library',
+subprocess.run(['xcrun', 'swiftc', '-disable-sandbox', '-swift-version', '5', '-O', '-parse-as-library',
     '-target', 'arm64-apple-macos15.0', '-lz', '-module-cache-path', str(WORK / 'swift-cache'),
     *[str(x) for x in sorted((ROOT / 'Sources').glob('*.swift'))],
     '-o', str(MACOS / 'Flowflow')], check=True)
-subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos15.0', '-framework', 'AppKit', str(ROOT / 'Helper/Monitor.swift'), '-o', str(MACOS / 'FlowflowMonitor')], check=True)
+subprocess.run(['xcrun', 'swiftc', '-disable-sandbox', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos15.0', '-framework', 'AppKit', str(ROOT / 'Helper/Monitor.swift'), '-o', str(MACOS / 'FlowflowMonitor')], check=True)
 icon_info = STAGE / 'icon-info.plist'
-subprocess.run(['xcrun', 'actool', '--compile', str(RESOURCES), '--platform', 'macosx',
-    '--minimum-deployment-target', '15.0', '--app-icon', 'AppIcon',
-    '--output-partial-info-plist', str(icon_info), str(ROOT / 'AppIcon.icon')], check=True)
+if '--reuse-icon' in sys.argv:
+    # Explicit opt-in for a restricted build environment; use only if the icon is unchanged.
+    previous_info = plistlib.loads((OUTPUT_APP / 'Contents/Info.plist').read_bytes())
+    for name in ('AppIcon.icns', 'Assets.car'):
+        shutil.copy2(OUTPUT_APP / 'Contents/Resources' / name, RESOURCES / name)
+    icon_info.write_bytes(plistlib.dumps({key: previous_info[key] for key in
+        ('CFBundleIconFile', 'CFBundleIconName') if key in previous_info}))
+else:
+    subprocess.run(['xcrun', 'actool', '--compile', str(RESOURCES), '--platform', 'macosx',
+        '--minimum-deployment-target', '15.0', '--app-icon', 'AppIcon',
+        '--output-partial-info-plist', str(icon_info), str(ROOT / 'AppIcon.icon')], check=True)
 (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps({
     **plistlib.loads(icon_info.read_bytes()),
     'CFBundleName': 'Flowflow', 'CFBundleDisplayName': 'Flowflow',
     'CFBundleIdentifier': BUNDLE_ID, 'CFBundleExecutable': 'Flowflow',
-    'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0.155',
-    'CFBundleVersion': '157', 'LSMinimumSystemVersion': '15.0',
+    'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.1.291',
+    'CFBundleVersion': '298', 'LSMinimumSystemVersion': '15.0',
+    'NSAudioCaptureUsageDescription': 'Flowflow 在本机分析正在播放的音乐，显示底部频谱并让歌词随鼓点闪动。',
     'LSUIElement': True, 'NSHighResolutionCapable': True,
     'CFBundleDevelopmentRegion': 'zh-Hans', 'CFBundleLocalizations': ['zh-Hans'],
     'NSHumanReadableCopyright': 'Includes MeloX (GPL-3.0) and MediaRemote Adapter (BSD-3-Clause).',

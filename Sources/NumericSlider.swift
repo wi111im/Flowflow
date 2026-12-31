@@ -17,11 +17,11 @@ struct NumericSlider: View {
     }
     var body: some View {
         HStack(spacing: 6) {
-            if let step {
-                Slider(value: $value, in: range, step: step).accessibilityLabel(label)
-            } else {
-                Slider(value: $value, in: range).accessibilityLabel(label)
-            }
+            Slider(value: Binding(get: { value }, set: { input in
+                let rounded = step.map { range.lowerBound + ((input - range.lowerBound) / $0).rounded() * $0 } ?? input
+                value = min(range.upperBound, max(range.lowerBound, rounded))
+            }), in: range)
+            .accessibilityLabel(label)
             TextField(label, value: displayedValue, format: .number.precision(.fractionLength(0...2)))
                 .labelsHidden().multilineTextAlignment(.trailing).monospacedDigit()
                 .frame(width: 58).accessibilityLabel("\(label)数值")

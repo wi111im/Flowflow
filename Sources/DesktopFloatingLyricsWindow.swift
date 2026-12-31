@@ -9,6 +9,12 @@ struct DesktopFloatingLyricsWindow: View {
     @Environment(DesktopAppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.panelMotion) private var motion
+    @Environment(\.panelContentVisible) private var contentVisible
+    @Environment(\.playerLyricColor) private var playerLyricColor
+    @State private var screenOrder: LyricScreenOrder?
+    @AppStorage("floatingLyrics.beatFlash") private var beatFlash = false
+    @AppStorage("floatingLyrics.beatBrightness") private var beatBrightness = 0.5
     @AppStorage("floatingLyrics.hoverControls") private var hoverControls = true
     @State private var hovering = false
     @AppStorage("floatingLyrics.readabilityStrength") private var readabilityStrength = 0.5
@@ -24,24 +30,39 @@ struct DesktopFloatingLyricsWindow: View {
     @AppStorage("floatingLyrics.colorBlue") private var colorBlue = 1.0
     var screenMotion: ScreenCharacterMotion? = nil
     var menuPreview = false
-    init(screenMotion: ScreenCharacterMotion? = nil, menuPreview: Bool = false) {
+    let previewHeight: CGFloat
+    let lyricsOnly: Bool
+    init(screenMotion: ScreenCharacterMotion? = nil, menuPreview: Bool = false, previewHeight: CGFloat = 145, lyricsOnly: Bool = false) {
+        self.lyricsOnly = lyricsOnly
+        self.previewHeight = previewHeight
         self.screenMotion = screenMotion
         self.menuPreview = menuPreview
     }
+    @State private var preparedRows = PreparedLyricRows()
+    @State private var dotsVisible = false
+    @State private var dotsFadingOut = false
     @State private var playbackProgress: TimeInterval = 0
     @State private var floatMotion = false
     @State private var floatClockRunning = false
+    @State private var panelWidth: CGFloat = 0
+    private var layoutWidth: CGFloat {
+        let inset = menuPreview ? CGFloat(26) : glowSafeInset(length: panelWidth, minimum: 14, fraction: 0.18)
+        return max(0, panelWidth - 2 * inset)
+    }
 
-    private var position: LyricPlaybackPosition {
-        LyricPlaybackTimeline.position(
-            at: playbackProgress,
-            in: model.lyrics.lyrics
-        )
+    private var alignmentDelta: CGFloat {
+        guard !reduceMotion, let origin = preferences.alignmentOrigin else { return 0 }
+        return origin.fraction - preferences.textAlignment.fraction
+    }
+
+    private var usesScreenMotion: Bool { screenMotion?.active == true }
+    private var movementProgress: Double {
+        usesScreenMotion ? (screenMotion?.progress ?? 1) : preferences.alignmentProgress
     }
 
     private var currentIndex: Int? {
-        guard let id = position.highlightedLyricID else { return nil }
-        return model.lyrics.lyrics.firstIndex { $0.id == id }
+        let timeline = model.lyrics.timeline
+        return timeline.index(for: timeline.position(at: playbackProgress).highlightedLyricID)
     }
 
     private var currentLine: LyricLine? {
@@ -49,13 +70,9 @@ struct DesktopFloatingLyricsWindow: View {
     }
 
     private var showsSongInformation: Bool {
-        guard model.player.currentSong != nil else { return false }
+        guard !lyricsOnly, model.player.currentSong != nil else { return false }
         if model.lyrics.isPureMusic || model.lyrics.hasNoLyrics { return true }
-        let lines = model.lyrics.lyrics
-        return !lines.isEmpty && lines.allSatisfy {
-            let text = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty || text == "..." || LyricsQuality.isInstrumentalText(text)
-        }
+        return model.lyrics.onlyInstrumentalLines
     }
 
     private var showsInstrumentalDots: Bool {
@@ -71,33 +88,6 @@ struct DesktopFloatingLyricsWindow: View {
 
     // Size the menu preview for the actual lines instead of clipping them to
     // a fixed-height box. A conservative width leaves room for font metrics.
-    private var menuPreviewHeight: CGFloat {
-        let width: CGFloat = 260
-        func height(_ text: String, size: CGFloat) -> CGFloat {
-            let font = NSFont(name: preferences.fontFamily, size: size)
-                ?? NSFont.systemFont(ofSize: size, weight: .bold)
-            let bounds = (text as NSString).boundingRect(
-                with: NSSize(width: width, height: 10000),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: font])
-            return ceil(bounds.height * 1.2) + 4
-        }
-        if showsInstrumentalDots { return 145 }
-        if showsSongInformation, let song = model.player.currentSong {
-            return max(145, height(song.name, size: 26 * fontScale)
-                + height(song.artist, size: 14 * fontScale) + 48)
-        }
-        var result: CGFloat = 48
-        for row in visibleLyricRows {
-            result += height(row.line.text, size: (row.isFocused ? 26 : 17) * fontScale)
-            if row.isFocused, preferences.showsTranslation, let translation = row.line.translation, !translation.isEmpty {
-                result += height(translation, size: 14 * fontScale) + CGFloat(preferences.lineSpacing)
-            }
-            result += CGFloat(preferences.lineSpacing)
-        }
-        return max(145, result)
-    }
-
     private var preferences: FloatingLyricsPreferences {
         model.settings.floatingLyrics
     }
@@ -107,11 +97,8 @@ struct DesktopFloatingLyricsWindow: View {
     }
 
     private var sourceTextColor: Color {
-        if SongColorOverride.isGoldenHour(model.player.currentSong) {
-            return Color(red: 1, green: 161.0 / 255.0, blue: 60.0 / 255.0)
-        }
-        if artworkColorEnabled { return model.artworkColor ?? (preferences.backgroundStyle.usesLightForeground ? .white : .primary) }
-        return customColorEnabled ? Color(red: colorRed, green: colorGreen, blue: colorBlue) : (preferences.backgroundStyle.usesLightForeground ? .white : .primary)
+        model.lyricColor(artworkEnabled: artworkColorEnabled, customEnabled: customColorEnabled,
+                         customColor: Color(red: colorRed, green: colorGreen, blue: colorBlue))
     }
 
     private var sourceRGB: (Double, Double, Double) {
@@ -122,7 +109,7 @@ struct DesktopFloatingLyricsWindow: View {
         return (resolved.redComponent, resolved.greenComponent, resolved.blueComponent)
     }
     private var primaryTextColor: Color {
-        ArtworkLyricColor.adaptiveTextColor(sourceTextColor, dark: colorScheme == .dark)
+        playerLyricColor ?? ArtworkLyricColor.adaptiveTextColor(sourceTextColor, dark: colorScheme == .dark)
     }
     private var lyricGlowColor: Color {
         let rgb = ArtworkLyricColor.makeVisible(sourceRGB)
@@ -136,21 +123,33 @@ struct DesktopFloatingLyricsWindow: View {
         case .shadow:
             .black.opacity(0.62)
         case .glow:
-            lyricGlowColor.opacity(min(1, 0.48 * preferences.glowIntensity))
+            model.resourceSaving ? .clear : lyricGlowColor.opacity(min(1, 0.48 * preferences.glowIntensity))
         }
+    }
+
+    private var isPresenting: Bool {
+        menuPreview ? contentVisible : FloatingLyricsWindowController.shared.isShowingLyrics
+    }
+
+    private var animatesLineChanges: Bool {
+        !reduceMotion && !model.resourceSaving && screenMotion?.visibilityTransition != true
+    }
+
+    private var usesGlow: Bool {
+        !model.resourceSaving && preferences.textEffect == .glow
     }
 
     private var textShadowRadius: CGFloat {
         switch preferences.textEffect {
         case .none: 0
         case .shadow: 3
-        case .glow: CGFloat(preferences.glowRadius)
+        case .glow: usesGlow ? CGFloat(preferences.glowRadius) : 0
         }
     }
 
     // A tighter inner halo keeps brighter glow visible without blurring the glyphs.
     private var glowCoreColor: Color {
-        preferences.textEffect == .glow
+        usesGlow
             ? lyricGlowColor.opacity(min(1, 0.30 * preferences.glowIntensity))
             : .clear
     }
@@ -162,18 +161,81 @@ struct DesktopFloatingLyricsWindow: View {
     private var projectionColor: Color {
         Color(nsColor: NSColor(primaryTextColor).blended(withFraction: 0.82, of: .black) ?? .black)
     }
-    private var projectionOpacity: Double { min(1, max(0, projectionStrength)) }
+    private var projectionOpacity: Double { model.resourceSaving ? 0 : min(1, max(0, projectionStrength)) }
 
     var body: some View {
         Group {
             if menuPreview {
-                lyricsContent
-            } else {
+                ZStack(alignment: .top) {
+                    let dots = showsInstrumentalDots && !showsSongInformation
+                    // Held and single-line lyrics use the same anchor as the normal playback rows.
+                    if let currentLine, !showsSongInformation {
+                        positionedMenuRows {
+                            lyricRows(backgroundOnly: false)
+                        }
+                        .coordinateSpace(name: "menuPlayback")
+                        .animation(lyricMovement, value: currentLine.id)
+                        .opacity(dotsVisible ? 0 : 1)
+                        .allowsHitTesting(!dots)
+                    } else if let line = songInformationLine {
+                        positionedMenuRows {
+                            StableLyricRowsLayout(activeIDs: [line.id], spacing: 0) {
+                                lyricRow(line: line, isFocused: true, forceTranslation: true, menuSize: 26)
+                                    .layoutValue(key: LyricRowIDKey.self, value: line.id)
+                                    .layoutValue(key: LyricRowFocusKey.self, value: true)
+                            }
+                        }
+                        .transition(lyricsSwapTransition)
+                    }
+                    if dots || dotsVisible || currentLine != nil {
+                        waitingDotsView
+                            .modifier(BeatBrightness(playing: model.player.isPlaying, resourceSaving: model.resourceSaving))
+                            .frame(width: MenuLyricLayout.textWidth, height: 32, alignment: frameAlignment)
+                            .padding(.top, MenuLyricLayout.topInset)
+                            .opacity(dotsVisible ? 1 : 0)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(width: 360, height: previewHeight, alignment: .top)
+                .onChange(of: showsInstrumentalDots && !showsSongInformation, initial: true) { old, value in
+                    let animate = !reduceMotion && old != value
+                    dotsFadingOut = animate && !value
+                    withAnimation(animate ? .easeInOut(duration: 0.46) : nil) {
+                        dotsVisible = value
+                    } completion: {
+                        if !value { dotsFadingOut = false }
+                    }
+                }
+            } else if isPresenting || screenMotion?.active == true {
                 floatingBody
+                    .modifier(LyricVisibility(progress: screenMotion?.visibilityTransition == true
+                        ? (screenMotion?.progress ?? 1) : 1))
             }
         }
-        .frame(height: menuPreview ? menuPreviewHeight : nil)
-        .background { LyricLayoutClock(playbackProgress: $playbackProgress) }
+        .background {
+            if isPresenting && screenMotion?.visibilityTransition != true {
+                LyricLayoutClock(playbackProgress: $playbackProgress)
+            }
+        }
+        .onChange(of: model.player.currentSong?.id) { _, _ in
+            if menuPreview { playbackProgress = model.player.estimatedProgress() }
+        }
+        .onChange(of: isPresenting, initial: true) { _, visible in
+            if !visible { hovering = false }
+            else if !menuPreview { playbackProgress = model.player.estimatedProgress() }
+        }
+        .task(id: preparationKey) {
+            guard menuPreview, let index = currentIndex else { return }
+            let lines = model.lyrics.lyrics
+            for line in lines.dropFirst(index + 1).prefix(4) {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                _ = prepare(line, preserveShared: !preferences.showsNextLine && animatesLineChanges)
+                if preferences.showsTranslation, let translation = line.translation {
+                    _ = preparedTranslation(translation, time: line.time)
+                }
+            }
+        }
         .task(id: model.player.isPlaying) {
             if model.player.isPlaying {
                 floatClockRunning = true
@@ -187,6 +249,13 @@ struct DesktopFloatingLyricsWindow: View {
                 floatClockRunning = false
             }
         }
+    }
+
+    private func positionedMenuRows<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(width: MenuLyricLayout.textWidth)
+            .padding(.top, previewHeight < 90 ? 4 : MenuLyricLayout.topInset)
+            .frame(height: previewHeight, alignment: .top)
     }
 
     private var floatingBody: some View {
@@ -259,9 +328,9 @@ struct DesktopFloatingLyricsWindow: View {
             }
         }
         .background {
-            if screenMotion?.active != true {
-            DesktopFloatingLyricsWindowConfiguration(hovering: $hovering, controlsEnabled: hoverControls)
-                .allowsHitTesting(false)
+            if screenMotion?.active != true && isPresenting {
+                DesktopFloatingLyricsWindowConfiguration(hovering: $hovering, controlsEnabled: hoverControls)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -272,7 +341,7 @@ struct DesktopFloatingLyricsWindow: View {
 
     private func hoverActionButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
         HoverPlaybackButton(symbol: symbol, label: label, color: primaryTextColor, glowColor: lyricGlowColor,
-            opacity: preferences.textOpacity, controlsVisible: hovering, glowIntensity: preferences.textEffect == .glow ? preferences.glowIntensity : 0,
+            opacity: preferences.textOpacity, controlsVisible: hovering, glowIntensity: usesGlow ? preferences.glowIntensity : 0,
             glowRadius: CGFloat(preferences.glowRadius) * fontScale, fontScale: fontScale,
             projectionColor: projectionColor, projectionOpacity: projectionOpacity,
             shadowOpacity: preferences.textEffect == .shadow ? 0.62 : readabilityShadow,
@@ -287,32 +356,31 @@ struct DesktopFloatingLyricsWindow: View {
                 + (preferences.showsTranslation ? [currentLine?.translation].compactMap { $0 } : [])
                 + (showsSongInformation ? [model.player.currentSong?.name, model.player.currentSong?.artist].compactMap { $0 } : [])
             let textWidth = (strings.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) * 1.15
-            let horizontalInset = menuPreview ? CGFloat(8) : glowSafeInset(length: geometry.size.width, minimum: 14, fraction: 0.18)
+            let horizontalInset = menuPreview ? CGFloat(26) : glowSafeInset(length: geometry.size.width, minimum: 14, fraction: 0.18)
             let contentWidth = showsInstrumentalDots && !showsSongInformation
                 ? max(WaitingDotsLayout.width(diameter: max(12, 18 * fontScale)), textWidth) : max(1, textWidth)
             let size = geometry.size
             let width = min(contentWidth, DesktopFloatingLyricsWindowMetrics.availableTextWidth(windowWidth: size.width, inset: horizontalInset))
-            let shadowOrigin = screenMotion?.presetShadowOrigin
-            let fade = shadowOrigin == nil ? 1 : (screenMotion?.progress ?? 1)
+            let left = horizontalInset + (size.width - 2 * horizontalInset - width) * preferences.textAlignment.fraction
+            let order = screenMotion?.visibilityTransition == true
+                ? LyricScreenOrder(screenCenter: screenMotion?.screenCenter ?? size.width / 2, left: left,
+                                   width: width, alignment: preferences.textAlignment.fraction)
+                : nil
             ZStack {
                 if !menuPreview {
-                    if let shadowOrigin {
-                        placedLyrics(lyricShadows(alignment: shadowOrigin.alignment), width: width, inset: horizontalInset,
-                                     height: size.height, alignment: shadowOrigin.alignment.frameAlignment)
-                            .offset(shadowOrigin.offset)
-                            .opacity(1 - fade)
-                    }
                     placedLyrics(lyricShadows(alignment: preferences.textAlignment), width: width, inset: horizontalInset,
                                  height: size.height, alignment: frameAlignment)
-                        .opacity(fade)
                 }
                 placedLyrics(lyricForeground, width: width, inset: horizontalInset, height: size.height, alignment: frameAlignment)
             }
+            .environment(\.lyricScreenOrder, order)
+            .onChange(of: order, initial: true) { _, value in screenOrder = value }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.5), value: primaryTextColor)
-        .animation(reduceMotion ? nil : (preferences.showsNextLine ? .timingCurve(0.65, 0, 0.34, 1.22, duration: 0.48) : .easeOut(duration: 0.20)), value: currentLine?.id)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: showsInstrumentalDots)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: showsSongInformation)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { panelWidth = $0 }
+        .animation(reduceMotion || menuPreview ? nil : .easeInOut(duration: 0.5), value: primaryTextColor)
+        .animation(lyricMovement, value: currentLine?.id)
+        .animation(animatesLineChanges ? .easeInOut(duration: 0.46) : nil, value: showsInstrumentalDots)
+        .animation(animatesLineChanges ? .easeInOut(duration: 0.34) : nil, value: showsSongInformation)
     }
 
     private func placedLyrics<Content: View>(_ content: Content, width: CGFloat, inset: CGFloat, height: CGFloat,
@@ -337,17 +405,16 @@ struct DesktopFloatingLyricsWindow: View {
                     .transition(lyricsSwapTransition)
             } else if showsInstrumentalDots {
                 let diameter = max(12, 18 * fontScale)
-                lyricRows(backgroundOnly: false, waitingDots: true, alignment: alignment)
-                    .opacity(0)
-                    .overlay(alignment: alignment.frameAlignment) {
-                        Color.clear.frame(width: WaitingDotsLayout.width(diameter: diameter), height: diameter + 8)
-                            .background { softDarkBackdrop }
-                    }
-                    .transition(lyricsSwapTransition)
+                Color.clear.frame(width: WaitingDotsLayout.width(diameter: diameter), height: diameter + 8)
+                    .background { if !usesScreenMotion && alignmentDelta == 0 { softDarkBackdrop } }
+                    .frame(maxWidth: .infinity, alignment: alignment.frameAlignment)
+                    .transition(dotsTransition)
             } else {
                 ZStack {
                     lyricRows(backgroundOnly: true, alignment: alignment)
-                    lyricRows(backgroundOnly: false, projectionOnly: true, alignment: alignment)
+                    if projectionOpacity > 0 {
+                        lyricRows(backgroundOnly: false, projectionOnly: true, alignment: alignment)
+                    }
                 }
                 .transition(lyricsSwapTransition)
             }
@@ -363,7 +430,7 @@ struct DesktopFloatingLyricsWindow: View {
             // Connection/error details remain in settings and the menu, never the overlay.
             if let line = songInformationLine {
                 ZStack {
-                    if !menuPreview && preferences.textEffect == .glow && preferences.glowIntensity > 0 {
+                    if !menuPreview && usesGlow && preferences.glowIntensity > 0 {
                         lyricRow(line: line, isFocused: true, forceTranslation: true, glowOnly: true)
                             .accessibilityHidden(true).allowsHitTesting(false)
                     }
@@ -371,14 +438,13 @@ struct DesktopFloatingLyricsWindow: View {
                 }
                     .transition(lyricsSwapTransition)
             } else if showsInstrumentalDots {
-                lyricRows(backgroundOnly: false, waitingDots: true)
-                    .opacity(0)
-                    .overlay(alignment: frameAlignment) { waitingDotsView.fixedSize() }
+                waitingDotsView
+                    .modifier(BeatBrightness(playing: model.player.isPlaying, resourceSaving: model.resourceSaving))
                     .frame(maxWidth: .infinity, alignment: frameAlignment)
-                .transition(lyricsSwapTransition)
+                    .transition(dotsTransition)
             } else {
                 ZStack {
-                    if !menuPreview && preferences.textEffect == .glow && preferences.glowIntensity > 0 {
+                    if !menuPreview && usesGlow && preferences.glowIntensity > 0 {
                         lyricRows(backgroundOnly: false, glowOnly: true)
                             .accessibilityHidden(true).allowsHitTesting(false)
                     }
@@ -390,24 +456,57 @@ struct DesktopFloatingLyricsWindow: View {
         }
     }
 
+    private var lyricMovement: Animation? {
+        guard animatesLineChanges else { return nil }
+        return preferences.showsNextLine ? .timingCurve(0.65, 0, 0.34, 1.22, duration: 0.48) : .easeOut(duration: 0.20)
+    }
+
+    private var allowsWrappedLyrics: Bool { menuPreview && previewHeight >= 90 }
+    private var wrapAnimation: Animation? {
+        animatesLineChanges ? .easeInOut(duration: 0.26) : nil
+    }
+
+    private var wrapTransition: AnyTransition {
+        guard animatesLineChanges else { return .identity }
+        return .modifier(active: LyricWrapFade(visibility: 0), identity: LyricWrapFade(visibility: 1))
+    }
+
+    private var menuPlaybackRows: [FloatingLyricRow] {
+        guard model.lyrics.heldLine == nil, let index = currentIndex else {
+            return visibleLyricRows
+        }
+        let count = preferences.showsNextLine ? 12 : 1
+        let start = index
+        let end = min(model.lyrics.lyrics.count, index + count)
+        return (start..<end).map { position in
+            FloatingLyricRow(line: model.lyrics.lyrics[position], isFocused: position == index, distance: position - index)
+        }
+    }
+
     private func lyricRows(backgroundOnly: Bool, glowOnly: Bool = false, projectionOnly: Bool = false,
-                           waitingDots: Bool = false, alignment: FloatingLyricsTextAlignment? = nil) -> some View {
+                           alignment: FloatingLyricsTextAlignment? = nil) -> some View {
         let alignment = alignment ?? preferences.textAlignment
-        let rows = waitingDots && visibleLyricRows.isEmpty
-            ? [FloatingLyricRow(line: LyricLine(time: 0, text: "字", translation: nil), isFocused: true)]
-            : visibleLyricRows
-        return StableLyricRowsLayout(activeIDs: rows.map(\.id), spacing: CGFloat(preferences.lineSpacing)) {
+        let rows = menuPreview ? menuPlaybackRows : visibleLyricRows
+        let spacing = CGFloat(preferences.lineSpacing) + (menuPreview ? MenuLyricLayout.topInset : 0)
+        let rowIDs = rows.map(\.id)
+        return StableLyricRowsLayout(activeIDs: rowIDs, spacing: spacing) {
             ForEach(rows) { row in
                 lyricRow(line: row.line, isFocused: row.isFocused, backgroundOnly: backgroundOnly, glowOnly: glowOnly,
-                         projectionOnly: projectionOnly, waitingDots: waitingDots, alignment: alignment)
-                    .opacity(waitingDots && !row.isFocused ? 0 : 1)
+                         projectionOnly: projectionOnly, alignment: alignment,
+                         menuSize: menuPreview ? MenuLyricLayout.size(distance: row.distance) : nil)
+                    .modifier(MenuPlaybackEffects(enabled: menuPreview, height: previewHeight,
+                                                  active: row.isFocused, playing: model.player.isPlaying,
+                                                  distance: row.distance,
+                                                  dots: showsInstrumentalDots))
                     .layoutValue(key: LyricRowIDKey.self, value: row.id)
                     .layoutValue(key: LyricRowFocusKey.self, value: row.isFocused)
-                    .transition(waitingDots ? .identity : (!preferences.showsNextLine && !reduceMotion && !sharedIndices(for: row.line).isEmpty
-                                ? .asymmetric(insertion: .identity, removal: .opacity) : lyricRowTransition))
+                    .transition(!preferences.showsNextLine && animatesLineChanges && prepare(row.line, preserveShared: true).hasShared
+                                ? .asymmetric(insertion: .identity, removal: .opacity) : lyricRowTransition)
                     .zIndex(row.isFocused ? 1 : 0)
             }
         }
+        .animation(wrapAnimation, value: allowsWrappedLyrics)
+        .animation(animatesLineChanges ? .easeInOut(duration: 0.42) : nil, value: rowIDs)
         .frame(maxWidth: .infinity, alignment: alignment.frameAlignment)
     }
 
@@ -417,6 +516,11 @@ struct DesktopFloatingLyricsWindow: View {
         // move the lyrics or alter their window width.
         let radius = CGFloat(FloatingLyricsPreferences.glowRadiusRange.upperBound) * max(1, fontScale)
         return max(minimum, min(radius * 2.5 + 4, max(minimum, length * fraction)))
+    }
+
+    private var dotsTransition: AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .opacity
     }
 
     private var lyricsSwapTransition: AnyTransition {
@@ -438,12 +542,12 @@ struct DesktopFloatingLyricsWindow: View {
     }
 
     private var lyricRowTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
+        guard animatesLineChanges else { return .identity }
         guard preferences.showsNextLine else { return .opacity }
         return .asymmetric(
             insertion: .offset(y: 18).combined(with: .opacity),
             removal: .offset(y: -56 * fontScale).combined(with: .opacity)
-                .animation(.easeOut(duration: 0.16))
+                .animation(.easeOut(duration: 0.20))
         )
     }
 
@@ -484,25 +588,31 @@ struct DesktopFloatingLyricsWindow: View {
     }
 
     private func lyricRow(line: LyricLine, isFocused: Bool, forceTranslation: Bool = false, backgroundOnly: Bool = false,
-                          glowOnly: Bool = false, projectionOnly: Bool = false, waitingDots: Bool = false,
-                          alignment: FloatingLyricsTextAlignment? = nil) -> some View {
+                          glowOnly: Bool = false, projectionOnly: Bool = false,
+                          alignment: FloatingLyricsTextAlignment? = nil, menuSize: CGFloat? = nil) -> some View {
         // Build attributed text once per row update, outside the display clock.
-        let units = highlightUnits(for: line)
-        let preparedText = timedText(for: line, units: units, preserveShared: isFocused && !preferences.showsNextLine && !reduceMotion)
-        let animates = (floatClockRunning && characterFloat && !reduceMotion)
-            || (model.player.isPlaying && isFocused && !units.isEmpty)
-        let scale: CGFloat = isFocused ? 1 : 17.0 / 26.0
+        let preserveShared = isFocused && !preferences.showsNextLine && animatesLineChanges
+        let prepared = prepare(line, preserveShared: preserveShared)
+        let preparedText = prepared.text
+        let lineLimit = allowsWrappedLyrics && isFocused ? 2 : 1
+        let useBeat = !model.resourceSaving && beatFlash && !reduceMotion && isFocused && model.player.isPlaying && !backgroundOnly && !projectionOnly && !glowOnly
+        let beatActive = useBeat && BeatFlash.shared.hasPulse
+        let floats = floatClockRunning && !model.resourceSaving && characterFloat && !reduceMotion && (menuSize ?? 26) >= 17
+        // Keep the same time source until the last visible frame of an external exit.
+        let animates = (isPresenting || usesScreenMotion) && motion?.stopped != true
+            && (floats || (model.player.isPlaying && isFocused && prepared.timed) || beatActive)
+        let scale: CGFloat = menuSize.map { $0 / 26 } ?? (isFocused ? 1 : 17.0 / 26.0)
         let alignment = alignment ?? preferences.textAlignment
         let anchor = UnitPoint(x: alignment == .leading ? 0 : alignment == .trailing ? 1 : 0.5, y: 0)
         return VStack(alignment: .leading, spacing: preferences.lineSpacing) {
             if preferences.showsNextLine && !forceTranslation {
                 translationRow(line: line, isFocused: isFocused, forceTranslation: forceTranslation, animates: animates,
                                backgroundOnly: backgroundOnly, glowOnly: glowOnly, projectionOnly: projectionOnly, alignment: alignment)
-                    .opacity(waitingDots || projectionOnly ? 0 : 1)
+                    .opacity(projectionOnly ? 0 : 1)
             }
             ScaledLyricLayout(scale: scale) {
-            TimelineView(.animation(minimumInterval: AnimationFrameRate.interval(targetFPS),
-                                    paused: !animates || backgroundOnly)) { context in
+            TimelineView(.animation(minimumInterval: AnimationFrameRate.interval(targetFPS, saving: model.resourceSaving),
+                                    paused: !animates || backgroundOnly || (projectionOnly && !isFocused))) { context in
                 preparedText
                     // Shape and wrap once at the final size; animate its transform.
                     .font(LyricsFontFamily.font(preferences.fontFamily, size: 26 * fontScale,
@@ -510,17 +620,21 @@ struct DesktopFloatingLyricsWindow: View {
                     .foregroundStyle(primaryTextColor.opacity(preferences.textOpacity))
                     .textRenderer(FloatingCharacterRenderer(
                         time: model.lyrics.heldLine?.id == line.id ? model.lyrics.heldTime : model.player.estimatedProgress(),
-                        amplitude: characterFloat && !reduceMotion && floatMotion ? CGFloat(min(6, max(0, floatAmplitude))) * fontScale : 0,
-                        motionTime: context.date.timeIntervalSinceReferenceDate,
-                        screenProgress: screenMotion?.progress ?? 1,
-                        screenOffset: screenMotion?.offset ?? .zero,
-                        screenAnimating: screenMotion?.active == true && !(projectionOnly && screenMotion?.presetShadowOrigin != nil),
-                        entering: screenMotion?.entering ?? true,
-                        rightFirst: screenMotion?.rightFirst ?? false,
-                    centerFirst: screenMotion?.centerFirst ?? false,
+                        amplitude: !model.resourceSaving && characterFloat && !reduceMotion && floatMotion ? CGFloat(min(6, max(0, floatAmplitude))) * fontScale : 0,
+                        motionTime: (motion?.time(context.date) ?? context.date).timeIntervalSinceReferenceDate,
+                        screenProgress: movementProgress,
+                        screenOrder: screenMotion?.visibilityTransition == true ? screenOrder : nil,
+                        screenOffset: usesScreenMotion ? (screenMotion?.offset ?? .zero) : .zero,
+                        screenAnimating: usesScreenMotion || alignmentDelta != 0,
+                        alignmentDelta: usesScreenMotion ? 0 : alignmentDelta,
+                        layoutWidth: menuPreview ? MenuLyricLayout.textWidth : layoutWidth,
+                        rowScale: scale,
+                        entering: !usesScreenMotion || screenMotion?.entering == true,
+                        rightFirst: usesScreenMotion ? screenMotion?.rightFirst == true : alignmentDelta < 0,
+                        centerFirst: usesScreenMotion && screenMotion?.centerFirst == true,
                         glowColor: lyricGlowColor,
                         glowRadius: CGFloat(preferences.glowRadius) * fontScale,
-                        glowIntensity: preferences.textEffect == .glow ? preferences.glowIntensity : 0,
+                        glowIntensity: usesGlow ? preferences.glowIntensity : 0,
                         dimCompletedLyrics: preferences.dimCompletedLyrics,
                         outlineWidth: blackOutline ? max(0.5, 0.7 * fontScale) : 0,
                         outlineOpacity: readabilityOutline,
@@ -528,48 +642,64 @@ struct DesktopFloatingLyricsWindow: View {
                         projectionColor: projectionColor, projectionOpacity: projectionOpacity,
                         projectionOnly: projectionOnly,
                         glowOnly: glowOnly,
-                        drawsGlow: glowOnly || menuPreview,
+                        drawsGlow: glowOnly,
                         drawingPadding: 0,
-                        focus: isFocused ? 1 : 0))
+                        focus: isFocused ? 1 : 0,
+                        beatStrength: beatActive ? BeatFlash.shared.strength(at: context.date) * beatBrightness * 2 : 0))
                     .animation(reduceMotion || screenMotion?.active == true ? nil : .easeInOut(duration: 0.7), value: floatMotion)
                     .animation(reduceMotion || screenMotion?.active == true ? nil : .easeInOut(duration: 0.7), value: characterFloat)
-                    .lineLimit(menuPreview ? nil : 1)
+                    .lineLimit(lineLimit)
+                    .truncationMode(.tail)
                     // Keep long lines within the available row instead of letting
                     // their intrinsic width escape the selected alignment edge.
                     .minimumScaleFactor(menuPreview ? 1 : 0.000001)
                     .fixedSize(horizontal: false, vertical: menuPreview)
                     .multilineTextAlignment(alignment.textAlignment)
+                    .shadow(color: menuPreview && isFocused && usesGlow ? textShadowColor : .clear,
+                            radius: CGFloat(preferences.glowRadius) * fontScale)
+                    .shadow(color: menuPreview && isFocused && usesGlow ? glowCoreColor : .clear,
+                            radius: CGFloat(preferences.glowRadius) * fontScale * 0.28)
                     .shadow(color: !glowOnly && !projectionOnly && preferences.textEffect == .shadow ? textShadowColor : .clear,
                             radius: textShadowRadius, y: textShadowOffset)
-                    .opacity(backgroundOnly || waitingDots ? 0 : 1)
-                    .background { if backgroundOnly { softDarkBackdrop } }
+                    .opacity(backgroundOnly ? 0 : 1)
+                    .background { if backgroundOnly && !usesScreenMotion && alignmentDelta == 0 { softDarkBackdrop } }
                     .background {
-                        if !backgroundOnly && !glowOnly && !projectionOnly && !waitingDots {
+                        if !backgroundOnly && !glowOnly && !projectionOnly {
                             lyricsInkRegion(line.text, size: (isFocused ? 26 : 17) * fontScale,
                                             weight: preferences.fontWeight.swiftUIWeight, lines: 2)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: alignment.frameAlignment)
+                    // Keep the outgoing glyph layout alive through the line break.
+                    .id(lineLimit)
+                    .transition(wrapTransition)
             }
+            .animation(wrapAnimation, value: lineLimit)
             .scaleEffect(scale, anchor: anchor)
+            .animation(animatesLineChanges ? .easeInOut(duration: 0.42) : nil, value: scale)
+
             }
             if !(preferences.showsNextLine && !forceTranslation) {
                 translationRow(line: line, isFocused: isFocused, forceTranslation: forceTranslation, animates: animates,
                                backgroundOnly: backgroundOnly, glowOnly: glowOnly, projectionOnly: projectionOnly, alignment: alignment)
-                    .opacity(waitingDots || projectionOnly ? 0 : 1)
+                    .opacity(projectionOnly ? 0 : 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: alignment.frameAlignment)
     }
 
     private var waitingDotsView: some View {
-        FloatingLyricsWaitingDots(
+        let diameter = max(12, 18 * fontScale)
+        let width = menuPreview ? MenuLyricLayout.textWidth : layoutWidth
+        return FloatingLyricsWaitingDots(
             diameter: max(12, 18 * fontScale), color: primaryTextColor.opacity(preferences.textOpacity),
             outline: blackOutline, outlineOpacity: readabilityOutline, readabilityShadow: readabilityShadow,
-            animates: floatMotion && !reduceMotion, screenProgress: screenMotion?.progress ?? 1,
-            screenDistance: screenMotion?.offset.height ?? 0, entering: screenMotion?.entering ?? true,
-            rightFirst: screenMotion?.rightFirst ?? false, centerFirst: screenMotion?.centerFirst ?? false)
-        .shadow(color: textShadowColor, radius: preferences.textEffect == .glow ? CGFloat(preferences.glowRadius) * fontScale : textShadowRadius, y: textShadowOffset)
+            moving: (!menuPreview || dotsVisible || dotsFadingOut) && (isPresenting || usesScreenMotion)
+                && model.player.isPlaying && !model.resourceSaving && !reduceMotion,
+            interval: AnimationFrameRate.interval(targetFPS), screenMotion: menuPreview ? nil : screenMotion,
+            alignmentOffset: alignmentDelta * max(0, width - WaitingDotsLayout.width(diameter: diameter)),
+            alignmentProgress: preferences.alignmentProgress)
+        .shadow(color: textShadowColor, radius: usesGlow ? CGFloat(preferences.glowRadius) * fontScale : textShadowRadius, y: textShadowOffset)
         .shadow(color: glowCoreColor, radius: CGFloat(preferences.glowRadius) * fontScale * 0.28)
     }
 
@@ -579,37 +709,46 @@ struct DesktopFloatingLyricsWindow: View {
                                 alignment: FloatingLyricsTextAlignment) -> some View {
             if isFocused, (preferences.showsTranslation || forceTranslation), let translation = line.translation,
                !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let preparedTranslation = motionText(translation, time: line.time)
-                TimelineView(.animation(minimumInterval: AnimationFrameRate.interval(targetFPS), paused: !animates || backgroundOnly)) { context in
+                let preparedTranslation = self.preparedTranslation(translation, time: line.time)
+                TimelineView(.animation(minimumInterval: AnimationFrameRate.interval(targetFPS, saving: model.resourceSaving), paused: !animates || backgroundOnly)) { context in
                 preparedTranslation
                     .font(LyricsFontFamily.font(preferences.fontFamily, size: 14 * fontScale, weight: .medium))
                     .foregroundStyle(primaryTextColor.opacity(preferences.textOpacity * FloatingLyricsTone.unplayedOpacity))
                     .textRenderer(FloatingCharacterRenderer(time: model.lyrics.heldLine?.id == line.id ? model.lyrics.heldTime : model.player.estimatedProgress(),
-                        amplitude: characterFloat && !reduceMotion && floatMotion ? CGFloat(min(6, max(0, floatAmplitude))) * fontScale : 0,
-                        motionTime: context.date.timeIntervalSinceReferenceDate,
-                        screenProgress: screenMotion?.progress ?? 1, screenOffset: screenMotion?.offset ?? .zero,
-                        screenAnimating: screenMotion?.active == true && !(projectionOnly && screenMotion?.presetShadowOrigin != nil),
-                        entering: screenMotion?.entering ?? true,
-                        rightFirst: screenMotion?.rightFirst ?? false,
-                        centerFirst: screenMotion?.centerFirst ?? false,
+                        amplitude: !model.resourceSaving && characterFloat && !reduceMotion && floatMotion ? CGFloat(min(6, max(0, floatAmplitude))) * fontScale : 0,
+                        motionTime: (motion?.time(context.date) ?? context.date).timeIntervalSinceReferenceDate,
+                        screenProgress: movementProgress,
+                        screenOrder: screenMotion?.visibilityTransition == true ? screenOrder : nil,
+                        screenOffset: usesScreenMotion ? (screenMotion?.offset ?? .zero) : .zero,
+                        screenAnimating: usesScreenMotion || alignmentDelta != 0,
+                        alignmentDelta: usesScreenMotion ? 0 : alignmentDelta,
+                        layoutWidth: menuPreview ? MenuLyricLayout.textWidth : layoutWidth,
+                        entering: !usesScreenMotion || screenMotion?.entering == true,
+                        rightFirst: usesScreenMotion ? screenMotion?.rightFirst == true : alignmentDelta < 0,
+                        centerFirst: usesScreenMotion && screenMotion?.centerFirst == true,
                         glowColor: lyricGlowColor, glowRadius: CGFloat(preferences.glowRadius) * fontScale,
-                        glowIntensity: preferences.textEffect == .glow ? preferences.glowIntensity : 0,
+                        glowIntensity: usesGlow ? preferences.glowIntensity : 0,
                         dimCompletedLyrics: false, outlineWidth: blackOutline ? max(0.5, 0.5 * fontScale) : 0,
                         outlineOpacity: readabilityOutline, readabilityShadow: readabilityShadow,
                         projectionColor: projectionColor, projectionOpacity: projectionOpacity,
                         projectionOnly: projectionOnly,
-                        glowOnly: glowOnly, drawsGlow: glowOnly || menuPreview,
+                        glowOnly: glowOnly, drawsGlow: glowOnly,
                         drawingPadding: 0))
-                    .lineLimit(menuPreview ? nil : 1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     // Keep long lines within the available row instead of letting
                     // their intrinsic width escape the selected alignment edge.
                     .minimumScaleFactor(menuPreview ? 1 : 0.000001)
                     .fixedSize(horizontal: false, vertical: menuPreview)
                     .multilineTextAlignment(alignment.textAlignment)
+                    .shadow(color: menuPreview && isFocused && usesGlow ? textShadowColor : .clear,
+                            radius: CGFloat(preferences.glowRadius) * fontScale)
+                    .shadow(color: menuPreview && isFocused && usesGlow ? glowCoreColor : .clear,
+                            radius: CGFloat(preferences.glowRadius) * fontScale * 0.28)
                     .shadow(color: !glowOnly && !projectionOnly && preferences.textEffect == .shadow ? textShadowColor : .clear,
                             radius: textShadowRadius, y: textShadowOffset)
                     .opacity(backgroundOnly ? 0 : 1)
-                    .background { if backgroundOnly { softDarkBackdrop } }
+                    .background { if backgroundOnly && !usesScreenMotion && alignmentDelta == 0 { softDarkBackdrop } }
                     .background {
                         if !backgroundOnly && !glowOnly && !projectionOnly {
                             lyricsInkRegion(translation, size: 14 * fontScale, weight: .medium, lines: 1)
@@ -634,10 +773,90 @@ struct DesktopFloatingLyricsWindow: View {
             }
     }
 
-    private func motionText(_ value: String, time: TimeInterval) -> Text {
-        LyricHighlightUnits.untimedMotionUnits(value).enumerated().reduce(Text("")) { text, pair in
-            text + lyricUnitText(pair.element, timing: LyricCharacterTiming(start: time, end: time, phaseIndex: pair.offset))
+    private struct PreparationKey: Equatable {
+        let current: String?
+        let lines: [LyricLine]
+        let songDuration: Double?
+        let estimate: Bool
+        let japanese: Bool
+        let shared: Bool
+        let translation: Bool
+    }
+
+    private var preparationKey: PreparationKey {
+        PreparationKey(current: currentLine?.id, lines: model.lyrics.lyrics,
+                       songDuration: model.player.currentSong?.duration,
+                       estimate: preferences.estimateWordTiming, japanese: model.lyrics.hasJapaneseText,
+                       shared: !preferences.showsNextLine && animatesLineChanges, translation: preferences.showsTranslation)
+    }
+
+    private final class PreparedLyricRows {
+        struct Key: Hashable {
+            let line: LyricLine
+            let shared: Bool
+            let estimate: Bool
+            let japanese: Bool
+            let duration: Double?
+            let next: Double?
+            let previous: LyricLine?
+            let previousEnd: Double?
         }
+        var rows: [Key: (text: Text, timed: Bool, hasShared: Bool)] = [:]
+        var translations: [String: Text] = [:]
+    }
+
+    private func prepare(_ line: LyricLine, preserveShared: Bool) -> (text: Text, timed: Bool, hasShared: Bool) {
+        let lines = model.lyrics.lyrics
+        let index = model.lyrics.timeline.index(for: line.id)
+        let next = index.flatMap { lines.dropFirst($0 + 1).first { $0.time > line.time }?.time }
+        let previous = index.flatMap { $0 > 0 && preserveShared ? lines[$0 - 1] : nil }
+        let previousEnd = previous.flatMap { prior in
+            let priorIndex = model.lyrics.timeline.index(for: prior.id)
+            return priorIndex.flatMap { lines.dropFirst($0 + 1).first { $0.time > prior.time }?.time }
+        }
+        let key = PreparedLyricRows.Key(line: line, shared: preserveShared,
+            estimate: preferences.estimateWordTiming, japanese: model.lyrics.hasJapaneseText,
+            duration: model.player.currentSong?.duration, next: next, previous: previous, previousEnd: previousEnd)
+        if let cached = preparedRows.rows[key] { return cached }
+        let units = highlightUnits(for: line, index: index, nextEnd: next)
+        let untimed = units.isEmpty ? LyricHighlightUnits.untimedMotionUnits(line.text, japanese: key.japanese) : []
+        var retained = Set<Int>()
+        if let previous {
+            let priorUnits = highlightUnits(for: previous, index: index, nextEnd: previousEnd)
+            let priorParts = priorUnits.isEmpty
+                ? LyricHighlightUnits.untimedMotionUnits(previous.text, japanese: key.japanese)
+                : priorUnits.map(\.text)
+            retained = LyricSharedText.match(priorParts, units.isEmpty ? untimed : units.map(\.text))
+        }
+        let result = (text: timedText(for: line, units: units, untimed: untimed, retained: retained),
+                      timed: !units.isEmpty, hasShared: !retained.isEmpty)
+        if preparedRows.rows.count >= 24 { preparedRows.rows.removeAll(keepingCapacity: true) }
+        preparedRows.rows[key] = result
+        return result
+    }
+
+    private func preparedTranslation(_ value: String, time: TimeInterval) -> Text {
+        let key = "\(time)-\(value)"
+        if let cached = preparedRows.translations[key] { return cached }
+        let text = motionText(value, time: time)
+        if preparedRows.translations.count >= 24 { preparedRows.translations.removeAll(keepingCapacity: true) }
+        preparedRows.translations[key] = text
+        return text
+    }
+
+    private func joinedText(_ pieces: [Text]) -> Text {
+        func join(_ range: Range<Int>) -> Text {
+            if range.count == 1 { return pieces[range.lowerBound] }
+            let middle = range.lowerBound + range.count / 2
+            return join(range.lowerBound..<middle) + join(middle..<range.upperBound)
+        }
+        return pieces.isEmpty ? Text("") : join(pieces.indices)
+    }
+
+    private func motionText(_ value: String, time: TimeInterval) -> Text {
+        joinedText(LyricHighlightUnits.untimedMotionUnits(value).enumerated().map { pair in
+            lyricUnitText(pair.element, timing: LyricCharacterTiming(start: time, end: time, phaseIndex: pair.offset))
+        })
     }
 
     private func lyricUnitText(_ value: String, timing: LyricCharacterTiming) -> Text {
@@ -646,53 +865,41 @@ struct DesktopFloatingLyricsWindow: View {
             return Text(value).customAttribute(timing)
         }
         let phaseStep = 1.0 / Double(value.count)
-        return value.enumerated().reduce(Text("")) { text, pair in
-            text + Text(String(pair.element)).customAttribute(timing)
+        return joinedText(value.enumerated().map { pair in
+            Text(String(pair.element)).customAttribute(timing)
                 .customAttribute(LyricLetterFloat(phaseOffset: Double(pair.offset) * phaseStep))
-        }
+        })
     }
 
-    private func highlightUnits(for line: LyricLine) -> [LyricHighlightUnit] {
-        let lines = model.lyrics.lyrics
-        guard let index = lines.firstIndex(where: { $0.id == line.id }) else {
+    private func highlightUnits(for line: LyricLine, index: Int?, nextEnd: Double?) -> [LyricHighlightUnit] {
+        guard index != nil else {
             return line.syllables.isEmpty ? [] : LyricHighlightUnits.make(for: line, japanese: model.lyrics.hasJapaneseText)
         }
         let durationEnd = line.duration.flatMap { $0.isFinite && $0 > 0 ? line.time + $0 : nil }
-        let nextEnd = lines.dropFirst(index + 1).first(where: { $0.time > line.time })?.time
         let songEnd = model.player.currentSong.flatMap { $0.duration.isFinite && $0.duration > line.time ? $0.duration : nil }
         let fallbackEnd = [durationEnd, nextEnd, songEnd].compactMap { $0 }.min()
-        return LyricHighlightUnits.make(for: line, japanese: model.lyrics.hasJapaneseText, fallbackEnd: fallbackEnd, estimate: preferences.estimateWordTiming)
+        return LyricHighlightUnits.make(for: line, japanese: model.lyrics.hasJapaneseText, fallbackEnd: fallbackEnd,
+                                        estimate: preferences.estimateWordTiming)
     }
 
-    private func timedText(for line: LyricLine, units: [LyricHighlightUnit], preserveShared: Bool = false) -> Text {
-        let parts = units.isEmpty ? LyricHighlightUnits.untimedMotionUnits(line.text, japanese: model.lyrics.hasJapaneseText) : units.map(\.text)
-        let retained = preserveShared ? sharedIndices(for: line) : []
+    private func timedText(for line: LyricLine, units: [LyricHighlightUnit],
+                           untimed: [String], retained: Set<Int>) -> Text {
         guard !units.isEmpty else {
             // Keep line-level timing, but give each character or word a separate
             // animation phase so untimed lines do not move as one block.
-            return parts.enumerated().reduce(Text("")) { text, pair in
-                text + lyricUnitText(pair.element, timing: LyricCharacterTiming(
+            return joinedText(untimed.enumerated().map { pair in
+                lyricUnitText(pair.element, timing: LyricCharacterTiming(
                     start: line.time, end: line.time, phaseIndex: pair.offset))
                     .customAttribute(LyricChangeFade(start: line.time, fades: !retained.isEmpty && !retained.contains(pair.offset)))
-            }
+            })
         }
-        return units.enumerated().reduce(Text("")) { text, pair in
+        return joinedText(units.enumerated().map { pair in
             let unit = pair.element
-            return text + lyricUnitText(unit.text, timing: LyricCharacterTiming(
+            return lyricUnitText(unit.text, timing: LyricCharacterTiming(
                 start: unit.start, end: unit.end, phaseIndex: pair.offset))
                 .customAttribute(LyricChangeFade(start: line.time, fades: !retained.isEmpty && !retained.contains(pair.offset)))
-        }
+        })
     }
-
-    private func sharedIndices(for line: LyricLine) -> Set<Int> {
-        guard let index = model.lyrics.lyrics.firstIndex(where: { $0.id == line.id }), index > 0 else { return [] }
-        func parts(_ line: LyricLine) -> [String] {
-            let units = highlightUnits(for: line)
-            return units.isEmpty ? LyricHighlightUnits.untimedMotionUnits(line.text, japanese: model.lyrics.hasJapaneseText) : units.map(\.text)
-        }
-        return LyricSharedText.match(parts(model.lyrics.lyrics[index - 1]), parts(line))
-    }
-
 
     private func lyricsInkRegion(_ text: String, size: CGFloat,
                                  weight: Font.Weight, lines: Int) -> some View {
@@ -703,6 +910,8 @@ struct DesktopFloatingLyricsWindow: View {
 }
 
 private extension FloatingLyricsTextAlignment {
+    var fraction: CGFloat { self == .leading ? 0 : self == .center ? 0.5 : 1 }
+
     var textAlignment: TextAlignment {
         switch self {
         case .leading: .leading
@@ -725,13 +934,20 @@ private extension FloatingLyricsTextAlignment {
 // shadows and scroll layout are rebuilt only when their visible state changes.
 private struct LyricLayoutClock: View {
     @Environment(DesktopAppModel.self) private var model
+    @Environment(\.panelMotion) private var motion
     @Binding var playbackProgress: TimeInterval
+    @State private var schedule = LayoutSchedule()
+
+    private final class LayoutSchedule {
+        var nextBoundary: TimeInterval?
+        var lastSample: TimeInterval = -.infinity
+    }
 
     var body: some View {
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .onChange(of: model.player.progress, initial: true) { _, _ in
+            .onChange(of: motion?.stopped == true ? nil : model.player.progress, initial: true) { _, _ in
                 update(force: !model.player.isPlaying)
             }
             .onChange(of: model.player.isPlaying) { _, _ in update(force: true) }
@@ -743,10 +959,25 @@ private struct LyricLayoutClock: View {
 
     private func update(force: Bool) {
         let now = model.player.estimatedProgress()
-        guard now != playbackProgress else { return }
-        if force || LyricGapPolicy.layoutChanged(from: playbackProgress, to: now, in: model.lyrics.lyrics) {
+        let movedBack = now < schedule.lastSample
+        schedule.lastSample = now
+        if !force, !movedBack, let nextBoundary = schedule.nextBoundary, now < nextBoundary { return }
+        let lines = model.lyrics.lyrics
+        let timeline = model.lyrics.timeline
+        let position = timeline.position(at: now)
+        let index = timeline.index(for: position.highlightedLyricID)
+        if force || movedBack || LyricGapPolicy.layoutChanged(from: playbackProgress, to: now, in: lines, timeline: timeline, index: index) {
             playbackProgress = now
         }
+        var boundary = position.nextTransitionTime ?? .infinity
+        if let index {
+            let line = lines[index]
+            if let end = LyricGapPolicy.endTime(for: line) {
+                let cutoff = index + 1 < lines.count ? end + 5 : end + 0.25
+                if cutoff >= now { boundary = min(boundary, cutoff) }
+            }
+        }
+        schedule.nextBoundary = boundary
     }
 }
 
@@ -762,21 +993,32 @@ enum LyricGapPolicy {
             return true
         }
         // Preserve the original authored/inferred gap rules.
-        let end = ([line.duration.flatMap { $0 > 0 ? line.time + $0 : nil }]
-            + line.syllables.map { Optional($0.endTime) })
-            .compactMap { $0 }.filter { $0.isFinite }.max()
-        guard let end, time >= end + 0.25 else { return false }
+        guard let end = endTime(for: line), time >= end + 0.25 else { return false }
         if let index, lines.indices.contains(index + 1) {
             return shouldShowDots(end: end, next: lines[index + 1].time, now: time)
         }
         return true
     }
 
+    static func endTime(for line: LyricLine) -> TimeInterval? {
+        var end = line.duration.flatMap { $0 > 0 ? line.time + $0 : nil } ?? -.infinity
+        for syllable in line.syllables where syllable.endTime.isFinite {
+            end = max(end, syllable.endTime)
+        }
+        return end.isFinite ? end : nil
+    }
+
     static func layoutChanged(from previous: TimeInterval, to current: TimeInterval, in lines: [LyricLine]) -> Bool {
-        let previousID = LyricPlaybackTimeline.position(at: previous, in: lines).highlightedLyricID
-        let currentID = LyricPlaybackTimeline.position(at: current, in: lines).highlightedLyricID
-        if previousID != currentID { return true }
-        guard let index = lines.firstIndex(where: { $0.id == currentID }) else { return false }
+        let timeline = LyricPlaybackTimeline(lines)
+        let index = timeline.index(for: timeline.position(at: current).highlightedLyricID)
+        return layoutChanged(from: previous, to: current, in: lines, timeline: timeline, index: index)
+    }
+
+    static func layoutChanged(from previous: TimeInterval, to current: TimeInterval, in lines: [LyricLine],
+                              timeline: LyricPlaybackTimeline, index: Int?) -> Bool {
+        let previousIndex = timeline.index(for: timeline.position(at: previous).highlightedLyricID)
+        if previousIndex != index { return true }
+        guard let index else { return false }
         let line = lines[index]
         return showsDots(for: line, index: index, in: lines, at: previous)
             != showsDots(for: line, index: index, in: lines, at: current)
@@ -836,6 +1078,7 @@ enum FloatingLyricsTone {
 private struct FloatingLyricRow: Identifiable {
     let line: LyricLine
     let isFocused: Bool
+    var distance = 0
     var id: LyricLine.ID { line.id }
 }
 
@@ -860,8 +1103,9 @@ private struct StableLyricRowsLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let rows = measurements(subviews, proposal: proposal)
+        let contentHeight = rows.reduce(0) { $0 + $1.1.height } + CGFloat(max(0, rows.count - 1)) * spacing
         return CGSize(width: proposal.width ?? rows.map { $0.1.width }.max() ?? 0,
-                      height: rows.reduce(0) { $0 + $1.1.height } + CGFloat(max(0, rows.count - 1)) * spacing)
+                      height: contentHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -878,6 +1122,22 @@ private struct StableLyricRowsLayout: Layout {
     }
 }
 
+private struct LyricWrapFade: AnimatableModifier {
+    var visibility: Double
+
+    var animatableData: Double {
+        get { visibility }
+        set { visibility = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let amount = min(1, max(0, visibility))
+        content
+            .opacity(amount * amount)
+            .blur(radius: 4 * (1 - amount))
+    }
+}
+
 /// The glyph layout stays at its final size while the compositor scales it.
 /// Only the occupied row height changes, keeping the next row's scroll continuous.
 private struct ScaledLyricLayout: Layout {
@@ -890,7 +1150,7 @@ private struct ScaledLyricLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let text = subviews.first else { return .zero }
         let size = text.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: size.width, height: size.height * scale)
+        return CGSize(width: proposal.width ?? size.width, height: size.height * scale)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -925,7 +1185,9 @@ private struct HoverPlaybackButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: max(20, 24 * fontScale), weight: playbackControlSymbolWeight(symbol)))
-                .foregroundStyle(color.opacity(controlsVisible ? opacity * (isHovered ? 1 : FloatingLyricsTone.unplayedOpacity) : 0))
+                .foregroundStyle((dragStartMouse != nil && !didDrag ? glowColor : color).opacity(controlsVisible ? opacity * (isHovered || dragStartMouse != nil ? 1 : FloatingLyricsTone.unplayedOpacity) : 0))
+                .scaleEffect(dragStartMouse != nil && !didDrag ? 0.68 : 1)
+                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.62), value: dragStartMouse != nil && !didDrag)
                 .shadow(color: projectionColor.opacity(controlsVisible ? projectionOpacity * opacity : 0), radius: 2.5 * fontScale, y: 1.5 * fontScale)
                 .shadow(color: .black.opacity(controlsVisible ? shadowOpacity * opacity : 0), radius: 2 * fontScale, y: 0.5 * fontScale)
                 .shadow(color: glowColor.opacity(isHovered ? min(1, glowIntensity * 0.22) * opacity : 0), radius: glowRadius)
@@ -972,74 +1234,86 @@ enum WaitingDotsLayout {
     static func width(diameter: CGFloat) -> CGFloat { diameter * 4.3 }
 }
 
-/// Clock-driven, staggered breathing dots. The timeline sleeps while paused
-/// or when Reduce Motion is enabled, rather than running a hidden timer.
 private struct FloatingLyricsWaitingDots: View {
-    @AppStorage("animation.targetFPS") private var targetFPS = AnimationFrameRate.defaultValue
     let diameter: CGFloat
     let color: Color
     let outline: Bool
     let outlineOpacity: Double
     let readabilityShadow: Double
-    let animates: Bool
-    let screenProgress: Double
-    let screenDistance: CGFloat
-    let entering: Bool
-    let rightFirst: Bool
-    let centerFirst: Bool
-    @State private var motionAmount = 0.0
-    @State private var clockRunning = false
+    @Environment(\.panelMotion) private var motion
+    @Environment(\.lyricScreenOrder) private var screenOrder
+    let moving: Bool
+    let interval: TimeInterval
+    var screenMotion: ScreenCharacterMotion? = nil
+    let alignmentOffset: CGFloat
+    let alignmentProgress: Double
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: AnimationFrameRate.interval(targetFPS), paused: !clockRunning)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: diameter * 0.65) {
-                ForEach(0..<3) { index in
-                    let phase = time * 2 * .pi / 2.8 - Double(index) * 0.7
-                    let wave = sin(phase) * motionAmount
-                    Circle()
-                        .fill(color)
-                        .overlay { Circle().strokeBorder(outline ? Color.black.opacity(outlineOpacity) : .clear, lineWidth: 0.7) }
-                        .shadow(color: .black.opacity(readabilityShadow), radius: 2, y: 0.5)
-                        .frame(width: diameter, height: diameter)
-                        .scaleEffect(1 + 0.10 * wave)
-                        .offset(y: -2.5 * wave)
-                        .modifier(WaitingDotTravel(progress: screenProgress, distance: screenDistance,
-                                                   index: index, rightFirst: rightFirst, centerFirst: centerFirst, entering: entering))
-                }
-            }
-            .frame(height: diameter + 8)
-            .background { DesktopFloatingLyricsInkHitRegion() }
-        }
-        .task(id: animates) {
-            if animates { clockRunning = true }
-            withAnimation(.easeInOut(duration: 0.7)) { motionAmount = animates ? 1 : 0 }
-            if !animates {
-                try? await Task.sleep(for: .seconds(0.7))
-                guard !Task.isCancelled else { return }
-                clockRunning = false
+        TimelineView(.animation(minimumInterval: interval, paused: !moving || motion?.stopped == true)) { context in
+        let distances = screenOrder?.distances(for: [diameter / 2, diameter * 2.15, diameter * 3.8])
+        HStack(spacing: diameter * 0.65) {
+            ForEach(0..<3) { index in
+                Circle()
+                    .fill(color)
+                    .overlay { Circle().strokeBorder(outline ? Color.black.opacity(outlineOpacity) : .clear, lineWidth: 0.7) }
+                    .shadow(color: .black.opacity(readabilityShadow), radius: 2, y: 0.5)
+                    .frame(width: diameter, height: diameter)
+                    .offset(y: moving ? sin((motion?.time(context.date) ?? context.date).timeIntervalSinceReferenceDate * 2 * .pi / 1.8 - Double(index) * 0.85) * min(4, diameter * 0.22) : 0)
+                    .modifier(WaitingDotScreenMotion(progress: screenMotion?.active == true ? (screenMotion?.progress ?? 1) : alignmentProgress,
+                        offset: screenMotion?.active == true ? (screenMotion?.offset ?? .zero) : CGSize(width: alignmentOffset, height: 0),
+                        active: screenMotion?.active == true || alignmentOffset != 0,
+                        entering: screenMotion?.active != true || screenMotion?.entering == true,
+                        rightFirst: screenMotion?.active == true ? screenMotion?.rightFirst == true : alignmentOffset < 0,
+                        centerFirst: screenMotion?.active == true && screenMotion?.centerFirst == true,
+                        distance: distances?[index],
+                        index: index))
             }
         }
+        }
+        .frame(height: diameter + 8)
+        .background { DesktopFloatingLyricsInkHitRegion() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("纯音乐或等待歌词")
         .accessibilityIdentifier("floatingLyrics.waitingDots")
     }
 }
 
-private struct WaitingDotTravel: ViewModifier, Animatable {
+extension EnvironmentValues {
+    @Entry var lyricScreenOrder: LyricScreenOrder? = nil
+}
+
+private struct LyricVisibility: AnimatableModifier {
     var progress: Double
-    let distance: CGFloat
-    let index: Int
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.opacity(CharacterScreenTransition.opacity(at: progress))
+    }
+}
+
+private struct WaitingDotScreenMotion: AnimatableModifier {
+    var progress: Double
+    let offset: CGSize
+    let active: Bool
+    let entering: Bool
     let rightFirst: Bool
     let centerFirst: Bool
-    let entering: Bool
+    let distance: Double?
+    let index: Int
     var animatableData: Double {
         get { progress }
         set { progress = newValue }
     }
     func body(content: Content) -> some View {
-        let position = CharacterScreenTransition.travelProgress(progress, index: index, total: 3, rightFirst: rightFirst, centerFirst: centerFirst, entering: entering)
-        content.offset(y: distance * (1 - position))
+        let travel = distance.map {
+            CharacterScreenTransition.travelProgress(progress, distanceFromEdge: $0, entering: entering)
+        } ?? (active ? CharacterScreenTransition.travelProgress(progress, index: index, total: 3,
+            rightFirst: rightFirst, centerFirst: centerFirst, entering: entering) : 1)
+        content.offset(x: offset.width * (1 - travel), y: offset.height * (1 - travel))
     }
 }
 
@@ -1131,8 +1405,12 @@ private struct FloatingCharacterRenderer: TextRenderer {
     var amplitude: CGFloat
     var motionTime: TimeInterval? = nil
     var screenProgress: Double = 1
+    var screenOrder: LyricScreenOrder?
     var screenOffset: CGSize = .zero
     var screenAnimating = false
+    var alignmentDelta: CGFloat = 0
+    var layoutWidth: CGFloat = 0
+    var rowScale: CGFloat = 1
     var entering = true
     var rightFirst = false
     var centerFirst = false
@@ -1150,6 +1428,7 @@ private struct FloatingCharacterRenderer: TextRenderer {
     var drawsGlow = true
     var drawingPadding: CGFloat = 0
     var focus: Double = 1
+    var beatStrength: Double = 0
 
     var animatableData: AnimatablePair<AnimatablePair<Double, CGFloat>, Double> {
         get { AnimatablePair(AnimatablePair(focus, amplitude), screenProgress) }
@@ -1157,11 +1436,12 @@ private struct FloatingCharacterRenderer: TextRenderer {
     }
 
     var displayPadding: EdgeInsets {
-        EdgeInsets(top: drawingPadding, leading: drawingPadding,
-                   bottom: drawingPadding, trailing: drawingPadding)
+        let vertical = screenAnimating ? screenOffset.height / rowScale : 0
+        return EdgeInsets(top: drawingPadding + max(0, -vertical), leading: drawingPadding,
+                          bottom: drawingPadding + max(0, vertical), trailing: drawingPadding)
     }
 
-    private enum Pass { case text, outline, halo, core, brightness, projection }
+    private enum Pass { case text, outline, halo, core, brightness, projection, beat }
 
     private struct RunAppearance {
         let offset: CGFloat
@@ -1176,24 +1456,41 @@ private struct FloatingCharacterRenderer: TextRenderer {
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
         if projectionOnly && (projectionOpacity <= 0 || focus <= 0) { return }
-        let runTimings = layout.flatMap { line in line.map { $0[LyricCharacterTiming.self] } }
         var strengthByTiming = [LyricCharacterTiming: Double]()
         if dimCompletedLyrics {
-            let timings = Array(Set(runTimings.compactMap { $0 }))
-            strengthByTiming = Dictionary(uniqueKeysWithValues: timings.map {
-                ($0, FloatingLyricsTone.dimmingStrength(for: $0, among: timings, at: time))
-            })
+            var sustained = [LyricCharacterTiming]()
+            var completed = [LyricCharacterTiming]()
+            var previous: LyricCharacterTiming?
+            for line in layout {
+                for run in line {
+                    guard let timing = run[LyricCharacterTiming.self], timing != previous,
+                          timing.start <= time, timing.end > timing.start else { continue }
+                    previous = timing
+                    if timing.end - timing.start > 0.4 { sustained.append(timing) }
+                    if time > timing.end + 0.5 { completed.append(timing) }
+                }
+            }
+            for timing in completed {
+                strengthByTiming[timing] = FloatingLyricsTone.dimmingStrength(for: timing, among: sustained, at: time)
+            }
         }
         // Every effect uses the same per-run position and singing state.
         // Evaluate them once instead of repeating them for every drawing pass.
         var appearances = [RunAppearance]()
-        appearances.reserveCapacity(runTimings.count)
+        appearances.reserveCapacity(layout.reduce(0) { $0 + $1.count })
+        let floatPhase = (motionTime ?? time) * 2 * Double.pi / 7.2
         var totalGlyphs = 0
         for line in layout {
             for run in line {
                 let timing = run[LyricCharacterTiming.self]
-                let floatIndex = Double(timing?.phaseIndex ?? totalGlyphs) + (run[LyricLetterFloat.self]?.phaseOffset ?? 0)
-                let phase = (motionTime ?? time) * 2 * Double.pi / 7.2 - floatIndex * 0.55
+                let offset: CGFloat
+                if amplitude == 0 {
+                    offset = 0
+                } else {
+                    let floatIndex = Double(timing?.phaseIndex ?? totalGlyphs) + (run[LyricLetterFloat.self]?.phaseOffset ?? 0)
+                    let phase = floatPhase - floatIndex * 0.55
+                    offset = amplitude * sin(phase)
+                }
                 let sung = timing?.progress(at: time) ?? 1
                 let brightness = FloatingLyricsTone.unplayedOpacity + (1 - FloatingLyricsTone.unplayedOpacity) * sung
                 let changeOpacity: Double
@@ -1203,13 +1500,28 @@ private struct FloatingCharacterRenderer: TextRenderer {
                     changeOpacity = 1
                 }
                 appearances.append(RunAppearance(
-                    offset: amplitude * sin(phase), changeOpacity: changeOpacity,
+                    offset: offset, changeOpacity: changeOpacity,
                     textOpacity: FloatingLyricsTone.unplayedOpacity * (1 - focus) + brightness * focus,
-                    sung: sung, sustained: timing?.glowStrength(at: time) ?? 0,
-                    dimming: timing.flatMap { strengthByTiming[$0] } ?? 0,
-                    projection: FloatingLyricsTone.projectionStrength(sung: timing == nil ? 0 : sung, focus: focus),
-                    brightness: (timing?.sustainedBrightness(at: time) ?? 0) * focus))
+                    sung: sung, sustained: drawsGlow ? timing?.glowStrength(at: time) ?? 0 : 0,
+                    dimming: strengthByTiming.isEmpty ? 0 : timing.flatMap { strengthByTiming[$0] } ?? 0,
+                    projection: projectionOnly ? FloatingLyricsTone.projectionStrength(sung: timing == nil ? 0 : sung, focus: focus) : 0,
+                    brightness: glowOnly || projectionOnly ? 0 : ((timing?.sustainedBrightness(at: time) ?? 0)
+                        + beatStrength * sung * 0.44) * focus))
                 totalGlyphs += run.count
+            }
+        }
+        // Every pass draws the same glyphs, including those skipped by an opacity filter.
+        let progress: [Double]?
+        if !screenAnimating {
+            progress = nil
+        } else if let screenOrder {
+            progress = wordDistances(in: layout, order: screenOrder).map {
+                CharacterScreenTransition.travelProgress(screenProgress, distanceFromEdge: $0, entering: entering)
+            }
+        } else {
+            progress = (0..<totalGlyphs).map { index in
+                CharacterScreenTransition.travelProgress(screenProgress, index: index, total: totalGlyphs,
+                    rightFirst: rightFirst, centerFirst: centerFirst, entering: entering)
             }
         }
         if projectionOnly {
@@ -1217,7 +1529,7 @@ private struct FloatingCharacterRenderer: TextRenderer {
                 var projection = context
                 projection.addFilter(.shadow(color: projectionColor.opacity(projectionOpacity), radius: 2.5, y: 1.5, options: .shadowOnly))
                 projection.drawLayer { layer in
-                    drawRuns(layout: layout, in: &layer, pass: .projection, appearances: appearances, totalGlyphs: totalGlyphs)
+                    drawRuns(layout: layout, in: &layer, pass: .projection, appearances: appearances, progress: progress)
                 }
             }
             return
@@ -1226,10 +1538,10 @@ private struct FloatingCharacterRenderer: TextRenderer {
             var shadow = context
             shadow.addFilter(.shadow(color: .black.opacity(readabilityShadow), radius: 2, y: 0.5, options: .shadowOnly))
             shadow.drawLayer { layer in
-                drawRuns(layout: layout, in: &layer, pass: .text, appearances: appearances, totalGlyphs: totalGlyphs)
+                drawRuns(layout: layout, in: &layer, pass: .text, appearances: appearances, progress: progress)
             }
         }
-        if !glowOnly && outlineWidth > 0 {
+        if !glowOnly && outlineWidth > 0 && outlineOpacity > 0 {
             var outline = context
             outline.opacity *= outlineOpacity
             outline.drawLayer { group in
@@ -1237,7 +1549,7 @@ private struct FloatingCharacterRenderer: TextRenderer {
                     var edge = group
                     edge.addFilter(.shadow(color: .black, radius: 0, x: CGFloat(x) * outlineWidth, y: CGFloat(y) * outlineWidth, options: .shadowOnly))
                     edge.drawLayer { layer in
-                        drawRuns(layout: layout, in: &layer, pass: .outline, appearances: appearances, totalGlyphs: totalGlyphs)
+                        drawRuns(layout: layout, in: &layer, pass: .outline, appearances: appearances, progress: progress)
                     }
                 }
             }
@@ -1248,12 +1560,12 @@ private struct FloatingCharacterRenderer: TextRenderer {
             var halo = context
             halo.addFilter(.shadow(color: glowColor, radius: glowRadius, options: .shadowOnly))
             halo.drawLayer { layer in
-                drawRuns(layout: layout, in: &layer, pass: .halo, appearances: appearances, totalGlyphs: totalGlyphs)
+                drawRuns(layout: layout, in: &layer, pass: .halo, appearances: appearances, progress: progress)
             }
             var core = context
             core.addFilter(.shadow(color: glowColor, radius: glowRadius * 0.28, options: .shadowOnly))
             core.drawLayer { layer in
-                drawRuns(layout: layout, in: &layer, pass: .core, appearances: appearances, totalGlyphs: totalGlyphs)
+                drawRuns(layout: layout, in: &layer, pass: .core, appearances: appearances, progress: progress)
             }
             // Additional light is introduced only in the upper half of the
             // slider, preserving the original subtle range at lower settings.
@@ -1263,33 +1575,67 @@ private struct FloatingCharacterRenderer: TextRenderer {
                 bloom.blendMode = .plusLighter
                 bloom.addFilter(.shadow(color: glowColor.opacity(gain), radius: glowRadius * 1.25, options: .shadowOnly))
                 bloom.drawLayer { layer in
-                    drawRuns(layout: layout, in: &layer, pass: .halo, appearances: appearances, totalGlyphs: totalGlyphs)
+                    drawRuns(layout: layout, in: &layer, pass: .halo, appearances: appearances, progress: progress)
                 }
                 var brightCore = context
                 brightCore.blendMode = .plusLighter
                 brightCore.addFilter(.shadow(color: Color.white.opacity(gain * 0.8), radius: max(1, glowRadius * 0.18), options: .shadowOnly))
                 brightCore.drawLayer { layer in
-                    drawRuns(layout: layout, in: &layer, pass: .core, appearances: appearances, totalGlyphs: totalGlyphs)
+                    drawRuns(layout: layout, in: &layer, pass: .core, appearances: appearances, progress: progress)
                 }
             }
         }
         if !glowOnly {
-            drawRuns(layout: layout, in: &context, pass: .text, appearances: appearances, totalGlyphs: totalGlyphs)
+            drawRuns(layout: layout, in: &context, pass: .text, appearances: appearances, progress: progress)
+        }
+        if !glowOnly && beatStrength > 0 && focus > 0.005 {
+            var flash = context
+            flash.addFilter(.shadow(color: .white.opacity(min(1, beatStrength * 0.44)), radius: 7, options: .shadowOnly))
+            flash.drawLayer { layer in
+                drawRuns(layout: layout, in: &layer, pass: .beat, appearances: appearances, progress: progress)
+            }
         }
         if !glowOnly && focus > 0.005 && appearances.contains(where: { $0.brightness > 0.001 }) {
             var highlight = context
             highlight.blendMode = .screen
             highlight.addFilter(.shadow(color: .white, radius: 0, options: .shadowOnly))
             highlight.drawLayer { layer in
-                drawRuns(layout: layout, in: &layer, pass: .brightness, appearances: appearances, totalGlyphs: totalGlyphs)
+                drawRuns(layout: layout, in: &layer, pass: .brightness, appearances: appearances, progress: progress)
             }
         }
     }
 
-    private func drawRuns(layout: Text.Layout, in context: inout GraphicsContext, pass: Pass, appearances: [RunAppearance], totalGlyphs: Int) {
+    private func wordDistances(in layout: Text.Layout, order: LyricScreenOrder) -> [Double] {
+        var centers: [CGFloat] = []
+        var wordIndex: [Int] = []
+        var lastPhase: Int?
+        var wordBounds = CGRect.null
+        for line in layout {
+            for run in line {
+                let phase = run[LyricCharacterTiming.self]?.phaseIndex
+                let rect = run.typographicBounds.rect
+                if phase != nil && phase == lastPhase && !centers.isEmpty {
+                    wordBounds = wordBounds.union(rect)
+                    centers[centers.count - 1] = wordBounds.midX
+                } else {
+                    wordBounds = rect
+                    centers.append(rect.midX)
+                }
+                lastPhase = phase
+                wordIndex.append(contentsOf: repeatElement(centers.count - 1, count: run.count))
+            }
+        }
+        let anchor = order.width * order.alignment
+        let distances = order.distances(for: centers.map { anchor + ($0 - anchor) * rowScale })
+        return wordIndex.map { distances[$0] }
+    }
+
+    private func drawRuns(layout: Text.Layout, in context: inout GraphicsContext, pass: Pass, appearances: [RunAppearance], progress: [Double]?) {
         var index = 0
         var runIndex = 0
         for line in layout {
+            let freeWidth = max(0, layoutWidth - line.typographicBounds.width * rowScale)
+            let horizontalOffset = screenOffset.width + alignmentDelta * freeWidth / max(0.1, rowScale)
             for run in line {
                 let appearance = appearances[runIndex]
                 runIndex += 1
@@ -1306,6 +1652,10 @@ private struct FloatingCharacterRenderer: TextRenderer {
                 if (pass == .text || pass == .outline || pass == .projection) && currentStrength > 0 {
                     runContext.opacity *= FloatingLyricsTone.completedOpacityMultiplier(currentStrength: currentStrength)
                 }
+                if pass == .beat {
+                    if appearance.sung <= 0.001 { index += run.count; continue }
+                    runContext.opacity *= appearance.sung
+                }
                 if pass == .brightness {
                     let amount = appearance.brightness
                     if amount <= 0.001 { index += run.count; continue }
@@ -1320,13 +1670,15 @@ private struct FloatingCharacterRenderer: TextRenderer {
                     if alpha <= 0.005 { index += run.count; continue }
                     runContext.opacity *= alpha
                 }
-                // Use identical glyph rendering at both ends of the animation.
+                guard let progress else {
+                    runContext.draw(run, options: .disablesSubpixelQuantization)
+                    index += run.count
+                    continue
+                }
                 for slice in run {
                     var glyph = runContext
-                    if screenAnimating {
-                        let eased = CharacterScreenTransition.travelProgress(screenProgress, index: index, total: totalGlyphs, rightFirst: rightFirst, centerFirst: centerFirst, entering: entering)
-                        glyph.translateBy(x: screenOffset.width * (1 - eased), y: screenOffset.height * (1 - eased))
-                    }
+                    let eased = progress[index]
+                    glyph.translateBy(x: horizontalOffset * (1 - eased), y: screenOffset.height * (1 - eased) / rowScale)
                     glyph.draw(slice, options: .disablesSubpixelQuantization)
                     index += 1
                 }
@@ -1375,5 +1727,87 @@ private final class LyricBlurView: NSVisualEffectView {
             ctx.restoreGState()
             return true
         }
+    }
+}
+
+extension DesktopAppModel {
+    func lyricColor(artworkEnabled: Bool, customEnabled: Bool, customColor: Color) -> Color {
+        if SongColorOverride.isGoldenHour(player.currentSong) {
+            return Color(red: 1, green: 161.0 / 255, blue: 60.0 / 255)
+        }
+        let fallback: Color = settings.floatingLyrics.backgroundStyle.usesLightForeground ? .white : .primary
+        if artworkEnabled { return artworkColor ?? fallback }
+        return customEnabled ? customColor : fallback
+    }
+}
+
+private enum MenuLyricLayout {
+    static let topInset: CGFloat = 12
+    static let textWidth: CGFloat = 308
+
+    static func size(distance: Int) -> CGFloat {
+        distance <= 0 ? 26 : max(12, 18 - CGFloat(distance))
+    }
+}
+
+private struct MenuPlaybackEffects: ViewModifier {
+    let enabled: Bool
+    let height: CGFloat
+    let active: Bool
+    let playing: Bool
+    let distance: Int
+    let dots: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content
+                .opacity(appeared || reduceMotion ? 1 : 0)
+                .onChange(of: dots, initial: true) { _, value in
+                    let delay = value ? 0 : Double(min(abs(distance), 6)) * 0.065
+                    withAnimation(.easeOut(duration: 0.34).delay(delay)) { appeared = !value }
+                }
+                .modifier(PlaybackLineVisibility(height: height, active: active, playing: playing, rowIndex: distance))
+        } else {
+            content
+        }
+    }
+}
+
+private struct PlaybackLineVisibility: ViewModifier {
+    let height: CGFloat
+    let active: Bool
+    let playing: Bool
+    let rowIndex: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var bounds = CGRect.zero
+    @State private var revealed = false
+
+    func body(content: Content) -> some View {
+        let inset = MenuLyricLayout.topInset
+        let distance = min(1, abs(bounds.midY - inset) / max(1, height - inset))
+        let fade = playing && !active ? distance * distance : 0
+        // Fade each row across the bottom edge instead of dropping the entire stack.
+        let clearance = min(bounds.maxY, height - bounds.minY)
+        let range = max(24, bounds.height + 10)
+        let fraction = min(1, max(0, clearance / range))
+        let edgeOpacity = active ? 1 : Double(fraction * fraction * (3 - 2 * fraction))
+        let visible = active || (bounds.height > 0 && edgeOpacity > 0)
+        content
+            .blur(radius: 3.5 * fade)
+            .opacity(active || reduceMotion || revealed ? edgeOpacity * (1 - 0.88 * Double(fade)) : 0)
+            .task(id: visible && !active && !reduceMotion) {
+                guard visible, !active, !reduceMotion else {
+                    revealed = false
+                    return
+                }
+                // A rapid resize can expose several rows in one layout pass.
+                let delay = Double(max(0, rowIndex - 1)) * 0.055
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.14)) { revealed = true }
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("menuPlayback")) } action: { bounds = $0 }
     }
 }

@@ -130,6 +130,20 @@ import AppKit
     }
 
     static func run() {
+        do {
+            let display = NSRect(x: -1280, y: 0, width: 1280, height: 800)
+            let available = NSRect(x: -1280, y: 0, width: 1280, height: 768)
+            let player = NSRect(x: -1280, y: 0, width: 360, height: 210)
+            let middle = NSPoint(x: -1150, y: 100)
+            precondition(PlayerReturnTarget.resolve(mouse: middle, player: player, screen: display, visible: available) == .none)
+            precondition(PlayerReturnTarget.resolve(mouse: NSPoint(x: -100, y: 100), player: player.offsetBy(dx: 920, dy: 0), screen: display, visible: available) == .none)
+            precondition(PlayerReturnTarget.resolve(mouse: NSPoint(x: -1150, y: 658), player: player.offsetBy(dx: 0, dy: 558), screen: display, visible: available) == .top)
+            precondition(PlayerReturnTarget.resolve(mouse: NSPoint(x: -1150, y: 780), player: player, screen: display, visible: available) == .menuBar)
+            precondition(PlayerReturnTarget.resolve(mouse: NSPoint(x: -1150, y: 802), player: player, screen: display, visible: available) == .beyondTop)
+        }
+        precondition(AnimationFrameRate.interval(60, saving: true) == 1.0 / 15)
+        precondition(AnimationFrameRate.interval(10, saving: true) == 1.0 / 10)
+        precondition(AnimationFrameRate.interval(60) == 1.0 / 60)
         var indicator = PlaybackIndicatorFilter()
         precondition(!indicator.update(playing: true, at: 0) && indicator.displayed)
         indicator.noteTrackSwitch(at: 1)
@@ -499,13 +513,31 @@ import AppKit
         print("PASS: untimed motion units preserve text and word grouping")
         precondition(PlaybackBridge.retryDelay(1) == 1 && PlaybackBridge.retryDelay(2) == 2)
         precondition(PlaybackBridge.retryDelay(10) == 15)
-        let leftScreen = NSRect(x: 0, y: 0, width: 1000, height: 800)
-        let rightScreen = NSRect(x: 1000, y: 0, width: 1000, height: 800)
-        let target = NSRect(x: 800, y: 200, width: 300, height: 100)
-        let dx = CharacterScreenTransition.displacement(for: target, screens: [leftScreen, rightScreen])
-        let outsideTransition = target.offsetBy(dx: 0, dy: -dx)
-        precondition(!outsideTransition.intersects(leftScreen) && !outsideTransition.intersects(rightScreen))
-        precondition(outsideTransition.maxY < min(leftScreen.minY, rightScreen.minY))
+        precondition(CharacterScreenTransition.travelDistance == 96)
+        let order = LyricScreenOrder(screenCenter: 200, left: 100, width: 200, alignment: 0.5)
+        let distances = order.distances(for: [0, 50, 100, 150, 200])
+        precondition(distances == [0, 0.5, 1, 0.5, 0])
+        for entering in [true, false] {
+            let edge = CharacterScreenTransition.travelProgress(0.5, distanceFromEdge: 0, entering: entering)
+            let middle = CharacterScreenTransition.travelProgress(0.5, distanceFromEdge: 1, entering: entering)
+            precondition(edge > middle)
+        }
+        precondition(CharacterScreenTransition.opacity(at: 0) == 0)
+        precondition(CharacterScreenTransition.opacity(at: 0.5) == 1)
+        precondition(CharacterScreenTransition.opacity(at: 1) == 1)
+        for index in 0..<10 {
+            var previous = -1.0
+            for step in 0...100 {
+                let progress = CharacterScreenTransition.travelProgress(Double(step) / 100, index: index, total: 10)
+                precondition(progress > previous)
+                previous = progress
+            }
+        }
+        for index in 0..<10 {
+            let before = CharacterScreenTransition.travelProgress(0.2, index: index, total: 10, entering: false)
+            let after = CharacterScreenTransition.travelProgress(0.1, index: index, total: 10, entering: false)
+            precondition(before > after && after > 0)
+        }
         precondition(CharacterScreenTransition.travelProgress(0, index: 0, total: 101) == 0)
         precondition(CharacterScreenTransition.travelProgress(1, index: 100, total: 101) == 1)
         let exitAtStart = 1 - CharacterScreenTransition.travelProgress(0.8, index: 0, total: 1, entering: false)
@@ -525,8 +557,7 @@ import AppKit
         let middle = CharacterScreenTransition.travelProgress(0.4, index: 2, total: 5, centerFirst: true)
         let edge = CharacterScreenTransition.travelProgress(0.4, index: 0, total: 5, centerFirst: true)
         precondition(middle > edge)
-        precondition(CharacterScreenTransition.displacement(for: target, screens: [leftScreen, rightScreen], upward: true) < 0)
-        print("PASS: alignment-aware character order and multi-display bounds")
+        print("PASS: alignment-aware character order, screen-edge order, accelerating downward travel and half-duration fades")
         let scrollLines = [LyricLine(time: 1, duration: 2, text: "First"),
                            LyricLine(time: 12, duration: 2, text: "Second")]
         precondition(!LyricGapPolicy.layoutChanged(from: 1.1, to: 2.8, in: scrollLines))
@@ -569,8 +600,8 @@ import AppKit
         let lrc = "[00:01.000]First\n[00:03.500]Second\n[00:08.000]Third"
         let lines = LyricParser.parse(yrc: "", lrc: lrc, translatedLRC: "[00:01.000]第一句\n[00:03.500]第二句")
         precondition(lines.count == 3 && lines[0].translation == "第一句")
-        precondition(LyricPlaybackTimeline.position(at: 0, in: lines).highlightedLyricID == nil)
-        precondition(LyricPlaybackTimeline.position(at: 3.5, in: lines).highlightedLyricID == lines[1].id)
+        precondition(LyricPlaybackTimeline(lines).position(at: 0).highlightedLyricID == nil)
+        precondition(LyricPlaybackTimeline(lines).position(at: 3.5).highlightedLyricID == lines[1].id)
         for title in ["Clock", "New track", "Test"] {
             SongOffsetStore(defaults: defaults).save(0, for: Song(id: title, name: title, artist: "Artist", albumName: "Album", duration: 120))
         }

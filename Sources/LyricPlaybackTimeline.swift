@@ -2,111 +2,82 @@ import Foundation
 
 struct LyricPlaybackPosition: Equatable {
     let highlightedLyricID: LyricLine.ID?
-    let activeLyricIDs: Set<LyricLine.ID>
     let nextTransitionTime: TimeInterval?
 }
 
-struct LyricFocusCascadeLineTiming: Equatable {
-    let delay: TimeInterval
-    let duration: TimeInterval
-}
+/// Rebuilt when the lyrics change. Retain the first match for duplicate IDs,
+/// as in the original linear lookup.
+struct LyricPlaybackTimeline {
+    private let lines: [LyricLine]
+    private let indices: [LyricLine.ID: Int]
+    private let latestEnds: [TimeInterval]
 
-struct LyricFocusCascadeTiming: Equatable {
-    let lineTimingsByLineOrder: [LyricFocusCascadeLineTiming]
-    let usesBounce: Bool
-
-    func lineTiming(for lineOrder: Int) -> LyricFocusCascadeLineTiming {
-        guard !lineTimingsByLineOrder.isEmpty else {
-            return LyricFocusCascadeLineTiming(delay: 0, duration: 0)
+    init(_ lines: [LyricLine]) {
+        self.lines = lines
+        var indices = [LyricLine.ID: Int](minimumCapacity: lines.count)
+        var ends = [TimeInterval]()
+        ends.reserveCapacity(lines.count)
+        var latestEnd = -TimeInterval.infinity
+        for (index, line) in lines.enumerated() {
+            if indices[line.id] == nil { indices[line.id] = index }
+            if let duration = line.duration, duration > 0 {
+                latestEnd = max(latestEnd, line.time + duration)
+            }
+            ends.append(latestEnd)
         }
-        let index = min(
-            max(lineOrder, lineTimingsByLineOrder.startIndex),
-            lineTimingsByLineOrder.index(
-                before: lineTimingsByLineOrder.endIndex
-            )
-        )
-        return lineTimingsByLineOrder[index]
+        self.indices = indices
+        latestEnds = ends
     }
-}
 
-enum LyricPlaybackTimeline {
-    private static let maximumFocusCascadeMinimumCatchUpDuration = 0.18
+    func index(for id: LyricLine.ID?) -> Int? {
+        guard let id else { return nil }
+        return indices[id]
+    }
 
-    static func position(
-        at playbackTime: TimeInterval,
-        in lyrics: [LyricLine]
-    ) -> LyricPlaybackPosition {
-        guard !lyrics.isEmpty else {
-            return LyricPlaybackPosition(
-                highlightedLyricID: nil,
-                activeLyricIDs: [],
-                nextTransitionTime: nil
-            )
+    func position(at time: TimeInterval) -> LyricPlaybackPosition {
+        var start = 0
+        var end = lines.count
+        while start < end {
+            let middle = start + (end - start) / 2
+            if lines[middle].time <= time { start = middle + 1 }
+            else { end = middle }
+        }
+        var boundary = start < lines.count ? lines[start].time : nil
+        guard start > 0 else {
+            return LyricPlaybackPosition(highlightedLyricID: nil, nextTransitionTime: boundary)
         }
 
-        var lowerBound = lyrics.startIndex
-        var upperBound = lyrics.endIndex
-        while lowerBound < upperBound {
-            let middleIndex = lowerBound + (upperBound - lowerBound) / 2
-            if lyrics[middleIndex].time <= playbackTime {
-                lowerBound = middleIndex + 1
-            } else {
-                upperBound = middleIndex
+        let latest = lines[start - 1]
+        var primary: LyricLine?
+        var secondary: LyricLine?
+        // Equal-time lines can share an ID even when only one has a duration.
+        // Keep that whole group, then stop once no earlier line can overlap.
+        for i in (0..<start).reversed() {
+            let line = lines[i]
+            if line.time < latest.time && latestEnds[i] <= time { break }
+            if let duration = line.duration, duration > 0 {
+                let endTime = line.time + duration
+                guard endTime > time else { continue }
+                if endTime < (boundary ?? .infinity) { boundary = endTime }
+            } else if line.id != latest.id {
+                continue
+            }
+            if line.agent?.alignment != .flipped {
+                if primary == nil { primary = line }
+            } else if secondary == nil {
+                secondary = line
             }
         }
-
-        let latestStartedLyricID = lowerBound > lyrics.startIndex
-            ? lyrics[lyrics.index(before: lowerBound)].id
-            : nil
-        var activeLyrics = lyrics[..<lowerBound].filter { line in
-            guard line.time <= playbackTime else { return false }
-            guard let duration = line.duration,
-                  duration > 0 else {
-                return line.id == latestStartedLyricID
-            }
-            return playbackTime < line.time + duration
-        }
-        if activeLyrics.isEmpty,
-           let latestStartedLyricID,
-           let highlightedLine = lyrics[..<lowerBound].last(where: {
-               $0.id == latestStartedLyricID
-           }) {
-            activeLyrics = [highlightedLine]
-        }
-        let highlightedLyricID = activeLyrics.last(where: {
-            $0.agent?.alignment != .flipped
-        })?.id ?? activeLyrics.last.map {
-            inheritedFocusLyricID(
-                for: $0,
-                in: lyrics[..<lowerBound]
-            )
-        } ?? latestStartedLyricID
-        let activeLyricIDs = Set(activeLyrics.map(\.id))
-        let nextStartTime = lowerBound < lyrics.endIndex
-            ? lyrics[lowerBound].time
-            : nil
-        let nextEndTime = activeLyrics.compactMap { line -> TimeInterval? in
-            guard let duration = line.duration,
-                  duration > 0 else {
-                return nil
-            }
-            let end = line.time + duration
-            return end > playbackTime ? end : nil
-        }.min()
-        let nextTransitionTime = [nextStartTime, nextEndTime]
-            .compactMap { $0 }
-            .min()
-        return LyricPlaybackPosition(
-            highlightedLyricID: highlightedLyricID,
-            activeLyricIDs: activeLyricIDs,
-            nextTransitionTime: nextTransitionTime
-        )
+        let focus = primary ?? secondary ?? latest
+        let id = focus.agent?.alignment == .flipped
+            ? inheritedFocusLyricID(for: focus, in: lines[..<start]) : focus.id
+        return LyricPlaybackPosition(highlightedLyricID: id, nextTransitionTime: boundary)
     }
 
     /// Overlapping independent agents join the current Apple Music focus
     /// group. They inherit its scroll owner instead of being promoted when
     /// the line that opened the group finishes.
-    private static func inheritedFocusLyricID(
+    private func inheritedFocusLyricID(
         for target: LyricLine,
         in startedLyrics: ArraySlice<LyricLine>
     ) -> LyricLine.ID {
@@ -152,197 +123,5 @@ enum LyricPlaybackTimeline {
         }
 
         return target.id
-    }
-
-    static func focusAnimationDuration(
-        for highlightedLyricID: LyricLine.ID?,
-        in lyrics: [LyricLine]
-    ) -> TimeInterval {
-        guard let availableDuration = availableFocusDuration(
-            for: highlightedLyricID,
-            in: lyrics
-        ) else {
-            return 0.3
-        }
-
-        return min(max(availableDuration * 0.35, 0.05), 0.3)
-    }
-
-    static func focusCascadeAnimationDuration(
-        baseDuration: TimeInterval,
-        preferredDuration: TimeInterval
-    ) -> TimeInterval {
-        let duration = max(baseDuration, 0)
-        let configuredDuration = preferredDuration.isFinite
-            ? max(preferredDuration, 0)
-            : 0
-        return max(duration, configuredDuration)
-    }
-
-    static func focusCascadeTiming(
-        maximumLineOrder: Int,
-        preferredDelayPerLine: TimeInterval,
-        preferredDelayIncreasePerLine: TimeInterval,
-        followingLineBaseDelay: TimeInterval,
-        preferredCatchUpCompletionRatio: Double,
-        focusColorLeadTime: TimeInterval,
-        baseAnimationDuration: TimeInterval,
-        preferredAnimationDuration: TimeInterval,
-        prefersBounce: Bool,
-        snapThreshold: TimeInterval,
-        remainingDuration: TimeInterval?
-    ) -> LyricFocusCascadeTiming? {
-        guard maximumLineOrder >= 0,
-              preferredDelayPerLine.isFinite,
-              preferredDelayPerLine >= 0,
-              preferredDelayIncreasePerLine.isFinite,
-              preferredDelayIncreasePerLine >= 0,
-              followingLineBaseDelay.isFinite,
-              followingLineBaseDelay >= 0,
-              preferredCatchUpCompletionRatio.isFinite,
-              baseAnimationDuration.isFinite,
-              baseAnimationDuration > 0 else {
-            return nil
-        }
-        let delayPerLine = max(preferredDelayPerLine, 0)
-        let delayIncreasePerLine = max(preferredDelayIncreasePerLine, 0)
-        let baseDelayForFollowingLines = max(followingLineBaseDelay, 0)
-        let catchUpCompletionRatio = min(
-            max(preferredCatchUpCompletionRatio, 0),
-            1
-        )
-        let fullAnimationDuration = max(
-            preferredAnimationDuration,
-            baseAnimationDuration
-        )
-        let fullTiming = LyricFocusCascadeTiming(
-            lineTimingsByLineOrder: focusCascadeLineTimings(
-                maximumLineOrder: maximumLineOrder,
-                delayPerLine: delayPerLine,
-                delayIncreasePerLine: delayIncreasePerLine,
-                followingLineBaseDelay: baseDelayForFollowingLines,
-                catchUpCompletionRatio: catchUpCompletionRatio,
-                animationDuration: fullAnimationDuration
-            ),
-            usesBounce: prefersBounce
-        )
-        guard let remainingDuration, remainingDuration.isFinite else {
-            return fullTiming
-        }
-
-        let availableDuration = remainingDuration
-            - max(focusColorLeadTime, 0)
-        let effectiveSnapThreshold = snapThreshold.isFinite
-            ? max(snapThreshold, 0)
-            : 0
-        guard availableDuration >= effectiveSnapThreshold else {
-            return nil
-        }
-        // Finish this cascade before the next lyric takes focus so a dense
-        // timeline cannot leave the lower rows perpetually catching up.
-        let availableAnimationDuration = min(
-            fullAnimationDuration,
-            availableDuration
-        )
-        return LyricFocusCascadeTiming(
-            lineTimingsByLineOrder: focusCascadeLineTimings(
-                maximumLineOrder: maximumLineOrder,
-                delayPerLine: delayPerLine,
-                delayIncreasePerLine: delayIncreasePerLine,
-                followingLineBaseDelay: baseDelayForFollowingLines,
-                catchUpCompletionRatio: catchUpCompletionRatio,
-                animationDuration: availableAnimationDuration
-            ),
-            usesBounce:
-                prefersBounce
-                    && availableAnimationDuration >= fullAnimationDuration
-        )
-    }
-
-    private static func focusCascadeLineTimings(
-        maximumLineOrder: Int,
-        delayPerLine: TimeInterval,
-        delayIncreasePerLine: TimeInterval,
-        followingLineBaseDelay: TimeInterval,
-        catchUpCompletionRatio: Double,
-        animationDuration: TimeInterval
-    ) -> [LyricFocusCascadeLineTiming] {
-        let catchUpCompletionTime =
-            animationDuration * catchUpCompletionRatio
-        let minimumCatchUpDuration = min(
-            maximumFocusCascadeMinimumCatchUpDuration,
-            animationDuration * 0.5
-        )
-        return (0...maximumLineOrder).map { lineOrder in
-            guard lineOrder > 0 else {
-                return LyricFocusCascadeLineTiming(
-                    delay: 0,
-                    duration: animationDuration
-                )
-            }
-            let delay = followingLineBaseDelay
-                + accumulatedFocusCascadeDelay(
-                    lineOrder: lineOrder,
-                    delayPerLine: delayPerLine,
-                    delayIncreasePerLine: delayIncreasePerLine
-                )
-            return LyricFocusCascadeLineTiming(
-                delay: delay,
-                duration: max(
-                    catchUpCompletionTime - delay,
-                    minimumCatchUpDuration
-                )
-            )
-        }
-    }
-
-    private static func accumulatedFocusCascadeDelay(
-        lineOrder: Int,
-        delayPerLine: TimeInterval,
-        delayIncreasePerLine: TimeInterval
-    ) -> TimeInterval {
-        let order = Double(max(lineOrder, 0))
-        let accumulatedIncrease = order * max(order - 1, 0) / 2
-        return order * delayPerLine
-            + accumulatedIncrease * delayIncreasePerLine
-    }
-
-    static func remainingFocusDuration(
-        for highlightedLyricID: LyricLine.ID?,
-        at playbackTime: TimeInterval,
-        in lyrics: [LyricLine]
-    ) -> TimeInterval? {
-        guard let highlightedLyricID,
-              playbackTime.isFinite,
-              let index = lyrics.firstIndex(where: { $0.id == highlightedLyricID }) else {
-            return nil
-        }
-        let followingIndex = lyrics.index(after: index)
-        guard followingIndex < lyrics.endIndex else { return nil }
-
-        let remainingDuration = lyrics[followingIndex].time - playbackTime
-        guard remainingDuration.isFinite else { return nil }
-        return max(remainingDuration, 0)
-    }
-
-    private static func availableFocusDuration(
-        for highlightedLyricID: LyricLine.ID?,
-        in lyrics: [LyricLine]
-    ) -> TimeInterval? {
-        guard let highlightedLyricID,
-              let index = lyrics.firstIndex(where: { $0.id == highlightedLyricID }) else {
-            return nil
-        }
-
-        let followingIndex = lyrics.index(after: index)
-        let availableDuration = followingIndex < lyrics.endIndex
-            ? lyrics[followingIndex].time - lyrics[index].time
-            : lyrics[index].duration
-        guard let availableDuration,
-              availableDuration.isFinite,
-              availableDuration > 0 else {
-            return nil
-        }
-        return availableDuration
     }
 }

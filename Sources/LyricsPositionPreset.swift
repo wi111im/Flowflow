@@ -73,7 +73,7 @@ enum LyricsPositionPreset: String, CaseIterable, Identifiable {
         let currentY = y == 0 ? ink.maxY : y == 2 ? ink.minY : ink.midY
         let targetY: CGFloat
         if y == 0 {
-            targetY = x == 1 ? screen.maxY - topCenterInset : screen.maxY - 23
+            targetY = x == 1 ? screen.maxY - topCenterInset : min(topLimit, visible.maxY) - 8
         } else if y == 2 {
             targetY = x == 1 ? visible.minY + 18 : screen.minY + bottomInset
         } else {

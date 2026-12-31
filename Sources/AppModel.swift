@@ -16,14 +16,21 @@ enum L10n {
 }
 
 @MainActor @Observable final class LyricsState {
+    private(set) var timeline = LyricPlaybackTimeline([])
     var lyrics = [LyricLine]() {
         didSet {
+            timeline = LyricPlaybackTimeline(lyrics)
             hasTranslations = lyrics.contains(where: \.hasTranslation)
             hasJapaneseText = lyrics.contains { LyricHighlightUnits.containsJapaneseKana($0.text) }
+            onlyInstrumentalLines = !lyrics.isEmpty && lyrics.allSatisfy {
+                let text = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty || text == "..." || LyricsQuality.isInstrumentalText(text)
+            }
         }
     }
     private(set) var hasTranslations = false
     private(set) var hasJapaneseText = false
+    private(set) var onlyInstrumentalLines = false
     var isPureMusic = false
     var hasNoLyrics = false
     var sourceStatus = ""
@@ -87,6 +94,23 @@ struct PlaybackIndicatorFilter {
     private let service = LyricsService()
     private var lyricTask: Task<Void, Never>?
     private var clock: Timer?
+    private var lyricsVisible = false
+    private(set) var playerVisible = false
+    private var spectrumVisible = true
+
+    func setSpectrumVisible(_ visible: Bool) {
+        guard spectrumVisible != visible else { return }
+        spectrumVisible = visible
+        updateWorkload()
+    }
+    private var beatEnabled = UserDefaults.standard.bool(forKey: "floatingLyrics.beatFlash")
+    var resourceSaving = UserDefaults.standard.bool(forKey: "animation.resourceSaving") {
+        didSet {
+            guard resourceSaving != oldValue else { return }
+            UserDefaults.standard.set(resourceSaving, forKey: "animation.resourceSaving")
+            updateWorkload()
+        }
+    }
     private var terminationObserver: NSObjectProtocol?
     private var started = false
     private var pendingEmpty: DispatchWorkItem?
@@ -113,36 +137,77 @@ struct PlaybackIndicatorFilter {
             guard let self else { return }
             self.connected = false
             self.player.suspend()
-            self.updateClock()
+            self.updateWorkload()
             self.playbackIndicator.notePlaybackCommand()
             self.updatePlaybackIndicator()
             self.status = message
             self.writeDiagnostics()
         }
         bridge.start()
-        updateClock()
+        updateWorkload()
         terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
             object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.stop() }
             }
     }
 
-    private func updateClock() {
-        guard started, player.isPlaying else {
+    func setLyricsVisible(_ visible: Bool) {
+        guard lyricsVisible != visible else { return }
+        lyricsVisible = visible
+        updateWorkload()
+    }
+
+    func setPlayerVisible(_ visible: Bool) {
+        guard playerVisible != visible else { return }
+        playerVisible = visible
+        updateWorkload()
+    }
+
+    func refreshBeatPreference() {
+        let enabled = UserDefaults.standard.bool(forKey: "floatingLyrics.beatFlash")
+        guard beatEnabled != enabled else { return }
+        beatEnabled = enabled
+        updateWorkload()
+    }
+
+    private func updateWorkload() {
+        let showingLyrics = lyricsVisible || playerVisible
+        let playing = started && player.isPlaying
+        BeatFlash.shared.configure(beat: playing && showingLyrics && beatEnabled && !resourceSaving,
+                                   spectrum: playing && spectrumVisible && playerVisible && !resourceSaving)
+        if playing && showingLyrics && beatEnabled && !resourceSaving {
+            BeatFlash.shared.beginLyrics(song: player.currentSong?.id ?? "playback")
+        }
+        guard playing && showingLyrics else {
             clock?.invalidate()
             clock = nil
             return
         }
-        guard clock == nil else { return }
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.player.tick() }
+        let interval = resourceSaving ? 1.0 / 15 : 0.05
+        guard clock?.timeInterval != interval else { return }
+        clock?.invalidate()
+        // Catch up immediately after a hidden window reappears or the mode changes.
+        player.tick()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.player.tick()
+            }
         }
         timer.tolerance = 0.01
         clock = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func stop() { stopFallbackMonitor(); pendingEmpty?.cancel(); pendingIndicator?.cancel(); bridge.stop(); clock?.invalidate(); clock = nil; lyricTask?.cancel() }
+    func stop() {
+        started = false
+        stopFallbackMonitor()
+        pendingEmpty?.cancel()
+        pendingIndicator?.cancel()
+        bridge.stop()
+        updateWorkload()
+        lyricTask?.cancel()
+    }
     func reconnect() { connected = false; clearPlayback(); status = "正在连接音乐播放器…"; bridge.start() }
 
     private func clearPlayback() {
@@ -150,7 +215,7 @@ struct PlaybackIndicatorFilter {
         lyricTask?.cancel()
         latestRemoteSample = nil
         player.clear()
-        updateClock()
+        updateWorkload()
         playbackIndicator.notePlaybackCommand()
         updatePlaybackIndicator()
         lyrics.lyrics = []
@@ -200,17 +265,15 @@ struct PlaybackIndicatorFilter {
         fallbackQueryInFlight = true
         let pid = application.processIdentifier
         let generation = fallbackGeneration
-        Task.detached(priority: .utility) { [weak self] in
-            let playing = PlayerFallbackState.playing(pid: pid)
-            await MainActor.run {
-                guard let self, self.fallbackGeneration == generation, self.fallbackPlayerID == id else { return }
-                self.fallbackQueryInFlight = false
-                guard let playing else { return }
-                self.player.updateFallbackPlayback(playing: playing)
-                self.updateClock()
-                self.updatePlaybackIndicator()
-                FloatingLyricsWindowController.shared.playbackChanged(playing)
-            }
+        Task { [weak self] in
+            let playing = await Task.detached(priority: .utility) { PlayerFallbackState.playing(pid: pid) }.value
+            guard let self, self.fallbackGeneration == generation, self.fallbackPlayerID == id else { return }
+            self.fallbackQueryInFlight = false
+            guard let playing else { return }
+            self.player.updateFallbackPlayback(playing: playing)
+            FloatingLyricsWindowController.shared.playbackChanged(playing)
+            self.updateWorkload()
+            self.updatePlaybackIndicator()
         }
     }
 
@@ -240,11 +303,9 @@ struct PlaybackIndicatorFilter {
         let previousSong = player.currentSong
         let previous = previousSong?.id
         let oldTime = lyrics.heldLine == nil ? player.estimatedProgress() : lyrics.heldTime
-        let oldID = LyricPlaybackTimeline.position(at: oldTime, in: lyrics.lyrics).highlightedLyricID
-        let oldLine = lyrics.lyrics.first { $0.id == oldID } ?? lyrics.heldLine
         latestRemoteSample = snapshot
         player.accept(snapshot, origin: origin)
-        updateClock()
+        updateWorkload()
         if let previousSong, previousSong.name != player.currentSong?.name || previousSong.artist != player.currentSong?.artist {
             playbackIndicator.noteTrackSwitch(at: ProcessInfo.processInfo.systemUptime)
         }
@@ -256,10 +317,18 @@ struct PlaybackIndicatorFilter {
                 lastTrackCommandTime = -Double.infinity
             }
             let changedTrack = previousSong != nil && (previousSong?.name != player.currentSong?.name || previousSong?.artist != player.currentSong?.artist)
-            reloadLyrics(holding: changedTrack ? oldLine : nil, heldTime: oldTime)
+            let oldLine: LyricLine?
+            if changedTrack {
+                let oldID = lyrics.timeline.position(at: oldTime).highlightedLyricID
+                oldLine = lyrics.timeline.index(for: oldID).map { lyrics.lyrics[$0] } ?? lyrics.heldLine
+            } else {
+                oldLine = nil
+            }
+            reloadLyrics(holding: oldLine, heldTime: oldTime)
         }
         else if !lyrics.lyrics.isEmpty || lyrics.isPureMusic {
-            status = lyrics.sourceStatus.isEmpty ? (lyrics.isPureMusic ? "纯音乐" : "歌词已同步") : lyrics.sourceStatus
+            let nextStatus = lyrics.sourceStatus.isEmpty ? (lyrics.isPureMusic ? "纯音乐" : "歌词已同步") : lyrics.sourceStatus
+            if status != nextStatus { status = nextStatus }
         }
         writeDiagnostics()
     }
@@ -365,7 +434,7 @@ struct PlaybackIndicatorFilter {
         status = "正在加载《\(song.name)》的歌词…"
         lyricTask = Task { [weak self, service] in
             let manual = await service.manualMatch(for: song)
-            if let self, self.player.currentSong?.id == song.id {
+            if !Task.isCancelled, let self, self.player.currentSong?.id == song.id {
                 self.lyrics.manualMatchSummary = manual.map { "手动匹配 · \($0.name)" } ?? ""
             }
             do {
@@ -373,7 +442,6 @@ struct PlaybackIndicatorFilter {
                     guard !Task.isCancelled, let self, self.player.currentSong?.id == song.id else { return }
                     self.lyrics.lyrics = LyricsQuality.displayLines(initial.lines)
                     self.lyrics.heldLine = nil
-                    FloatingLyricsWindowController.shared.firstLyricsAvailable()
                     self.lyrics.isPureMusic = initial.pureMusic
                     self.lyrics.hasNoLyrics = initial.lines.isEmpty && !initial.pureMusic
                     self.lyrics.sourceSongID = initial.songID
@@ -385,7 +453,6 @@ struct PlaybackIndicatorFilter {
                 guard let self, self.player.currentSong?.id == song.id else { return }
                 self.lyrics.lyrics = LyricsQuality.displayLines(result.lines)
                 self.lyrics.heldLine = nil
-                FloatingLyricsWindowController.shared.firstLyricsAvailable()
                 self.lyrics.isPureMusic = result.pureMusic
                 self.lyrics.hasNoLyrics = result.lines.isEmpty && !result.pureMusic
                 self.lyrics.sourceSongID = result.songID
@@ -460,15 +527,18 @@ struct PlaybackIndicatorFilter {
         }
     }
 
+    private let diagnosticDateFormatter = ISO8601DateFormatter()
+
     private func syncDiagnosticSample() -> [String: Any] {
-        let line = LyricPlaybackTimeline.position(at: player.estimatedProgress(), in: lyrics.lyrics).highlightedLyricID
+        let progress = player.estimatedProgress()
+        let line = lyrics.timeline.position(at: progress).highlightedLyricID
         var json: [String: Any] = ["title": player.currentSong?.name ?? "", "artist": player.currentSong?.artist ?? "",
-            "playing": player.isPlaying, "progress": player.estimatedProgress(), "status": status,
+            "playing": player.isPlaying, "progress": progress, "status": status,
             "lastSyncOrigin": player.lastSampleOrigin.rawValue, "lastSyncCorrection": player.lastCorrection,
             "discardedTimingSamples": player.discardedTimingSamples,
             "lyricsSource": lyrics.sourceStatus, "selectionReason": lyrics.selectionReason,
             "lyricCount": lyrics.lyrics.count, "currentLine": line ?? "", "connected": connected]
-        json["capturedAt"] = ISO8601DateFormatter().string(from: Date())
+        json["capturedAt"] = diagnosticDateFormatter.string(from: Date())
         json["uptime"] = ProcessInfo.processInfo.systemUptime
         json["manualOffset"] = player.offset
         json["sourceSongID"] = lyrics.sourceSongID
@@ -491,6 +561,9 @@ struct PlaybackIndicatorFilter {
 @MainActor enum PreferencesMigration {
     static func run() {
         let defaults = UserDefaults.standard
+        if let style = defaults.string(forKey: "spectrum.style"), !["极光", "霓虹曲线"].contains(style) {
+            defaults.set("极光", forKey: "spectrum.style")
+        }
         guard !defaults.bool(forKey: "standalone.preferencesImported") else { return }
         if defaults.object(forKey: "floatingLyrics.textEffect") == nil {
             defaults.set("glow", forKey: "floatingLyrics.textEffect")
