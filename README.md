@@ -15,6 +15,58 @@
 3. 如果桌面上没有歌词，点击播放面板底部横条，在快捷菜单中选择「打开歌词」。
 4. 歌词不匹配时，从同一菜单进入「设置…」，在「歌词」中选择「搜索歌词」并手动匹配。
 
+## 播放器
+
+### 播放控制与歌曲配色
+
+| 同步歌词 | 歌曲信息 |
+| :---: | :---: |
+| <img src="assets/preview/compact.png" alt="蓝色播放面板显示当前歌词" width="380"> | <img src="assets/preview/track.png" alt="紫色播放面板显示歌名与歌手" width="380"> |
+| 当前句随播放进度高亮。用中间的按钮切歌、暂停或继续播放。 | 面板也可以显示歌名和歌手。进度条和频谱随歌曲换色。 |
+
+### 多行歌词与实时频谱
+
+拖动面板底部的横条，可以把播放器从菜单栏移到桌面。滚动调整歌词区高度，当前句始终在顶部，展开后能看到更多后续歌词。
+
+| 极光频谱 | 曲线频谱 |
+| :---: | :---: |
+| <img src="assets/preview/aurora.png" alt="多行日文歌词和橙色极光频谱" width="390"> | <img src="assets/preview/curve.png" alt="多行英文歌词和蓝色曲线频谱" width="390"> |
+| 多层波形随音乐起伏。 | 用一条发光曲线显示频谱变化。 |
+
+## 桌面歌词
+
+收起播放面板后，歌词仍可悬浮在桌面上。开启「显示后续歌词」后，当前句下方会显示下一句。关闭「悬停控制」即可点击歌词后面的窗口。
+
+| 中文逐字高亮 | 日文歌词高亮 |
+| :---: | :---: |
+| <img src="assets/preview/lyrics-zh.png" alt="浅色桌面上的中文歌词，已唱部分高亮" width="370"> | <img src="assets/preview/lyrics-ja.png" alt="浅色桌面上的日文歌词，当前词高亮" width="370"> |
+
+| 深色桌面上的中文歌词 | 深色桌面上的葡萄牙语歌词 |
+| :---: | :---: |
+| <img src="assets/preview/lyrics-zh-dark.png" alt="深色背景上的黄色中文歌词和下一句" width="370"> | <img src="assets/preview/lyrics-pt.png" alt="深色背景上的红色葡萄牙语歌词和下一句" width="370"> |
+
+## 设置
+
+### 歌词
+
+<img src="assets/preview/settings-lyrics.png" alt="歌词设置页，包含歌词搜索、翻译、后续歌词、字体和辉光调节" width="520">
+
+可以手动搜索歌词，分别设置是否显示翻译和下一句。歌曲只有逐行时间戳时，可以开启逐词高亮估算。字体、字号、字重、对齐方式和透明度都能调整，还可以让文字轻微漂浮、随鼓点闪动，或单独调节辉光的强度和范围。
+
+歌词快了或慢了，用播放面板的「−」和「+」微调时间。Flowflow 会按歌曲保存偏移，部分歌曲已有[预设偏移](Resources/DefaultSongOffsets.plist)。
+
+### 窗口与界面
+
+| 深色模式 | 浅色模式 |
+| :---: | :---: |
+| <img src="assets/preview/settings-dark.png" alt="深色窗口与界面设置页，显示九宫格定位和触觉反馈选项" width="390"> | <img src="assets/preview/settings-light.png" alt="浅色窗口与界面设置页，显示位置微调和频谱开关" width="390"> |
+
+从九宫格选择歌词位置，再用箭头按钮微调。可以固定悬浮窗口的位置，分别开启或关闭悬停控制和窗口切换震动反馈。界面可以跟随系统，也可以固定为深色或浅色。
+
+### 频谱与性能
+
+在「频谱」中切换极光和曲线样式，或关闭底部频谱。开启「省资源模式」后，歌词仍会同步高亮。
+
 ## English
 
 **Flowflow brings synced lyrics to your Mac desktop.** Follow songs from Apple Music, NetEase Cloud Music, or QQ Music with word-by-word highlighting, translations, and a preview of the next line. Turn off hover controls to click through the lyrics to the window behind them.
@@ -22,29 +74,6 @@
 [Download Flowflow 1.1.319](https://github.com/wi111im/Flowflow/releases/download/v1.1.319/Flowflow-1.1.319-macOS-arm64.zip) for Apple silicon Macs running macOS 15 or later. Unzip the archive, move Flowflow to Applications, and open it. Play a song, then click the Flowflow menu bar icon. Use the bar at the bottom of the player to show or hide desktop lyrics.
 
 Flowflow is an independent project and is not affiliated with the supported music services.
-
-## 界面截图
-
-**中文逐字高亮与下一句**
-
-![中文歌词逐字高亮，下方显示下一句](assets/desktop.png)
-
-**英文逐词高亮与中文翻译**
-
-![英文歌词逐词高亮，上方显示中文翻译](assets/translation.png)
-
-**菜单栏播放面板**
-
-<img src="assets/panel.png" width="360" alt="播放进度、歌词预览、播放控制和悬浮歌词选项">
-
-## 功能
-
-- 自定义歌词位置、字体和颜色，开启逐字漂浮或发光效果。
-- 调整字号、字重、透明度和歌词时间，按歌曲保存时间偏移。
-- 通过悬浮歌词和状态栏进行播放控制，并跟随支持的播放器启动或退出。
-- 状态栏播放器可以拖到桌面上独立使用，滚动调整歌词区高度，当前句始终显示在歌词区顶部。
-- 歌词可以随鼓点闪动，播放器底部可以显示「极光」或「曲线」频谱。省资源模式下也能保留歌词同步和高亮。
-- 部分歌曲已预设歌词时间偏移，具体条目见 `Resources/DefaultSongOffsets.plist`。
 
 ## 运行与构建
 
