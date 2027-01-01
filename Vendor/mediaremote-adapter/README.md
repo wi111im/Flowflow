@@ -458,7 +458,7 @@ please open an issue or create a pull request.
 ## Why this works
 
 According to the findings by [@My-Iris](https://github.com/Mx-Iris) in
-[this comment](https://github.com/aviwad/LyricFever/issues/94#issuecomment-2746155419)
+[this comment](https://github.com/aviwadhwa2003/LyricFever/issues/94#issuecomment-2746155419)
 processes with a bundle identifier starting with `com.apple.`
 are granted permission to access the MediaRemote framework.
 The Perl platform binary `/usr/bin/perl`
@@ -530,7 +530,7 @@ would still only work with AppleScript automation.
 
 Thank you [@My-Iris](https://github.com/Mx-Iris)
 for providing insight into the changes made since macOS 15.4:
-[aviwad/LyricFever#94](https://github.com/aviwad/LyricFever/issues/94#issuecomment-2746155419)
+[aviwad/LyricFever#94](https://github.com/aviwadhwa2003/LyricFever/issues/94#issuecomment-2746155419)
 
 ## License
 
