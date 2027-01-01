@@ -1,10 +1,27 @@
 # Flowflow
 
-Flowflow 是 macOS 上的悬浮歌词工具。它读取网易云音乐、QQ 音乐或 Apple Music 的播放状态，显示与播放进度同步的歌词。
+**在 Mac 桌面上看同步歌词，听歌时不用切回播放器。**
 
-本项目为非官方项目，与上述播放器及其运营方没有隶属或授权关系。
+支持网易云音乐、QQ 音乐和 Apple Music。歌词随播放进度逐字或逐词高亮，也可以显示翻译和下一句。关闭「悬停控制」后，鼠标可以直接点击歌词后面的窗口。
 
-[下载 Flowflow 1.1.319（Apple Silicon，macOS 15 或更高版本）](https://github.com/wi111im/Flowflow/releases/download/v1.1.319/Flowflow-1.1.319-macOS-arm64.zip) · [更新日志](RELEASE_NOTES.md)
+**[下载 Flowflow 1.1.319](https://github.com/wi111im/Flowflow/releases/download/v1.1.319/Flowflow-1.1.319-macOS-arm64.zip)** · [更新日志](RELEASE_NOTES.md) · [English](#english)
+
+适用于搭载 Apple 芯片的 Mac，需 macOS 15 或更高版本。
+
+## 快速开始
+
+1. 下载并解压 ZIP，将 `Flowflow.app` 拖入「应用程序」并打开。
+2. 在支持的播放器里播放一首歌。点击菜单栏的 Flowflow 图标，查看播放进度和歌词。
+3. 如果桌面上没有歌词，点击播放面板底部横条，在快捷菜单中选择「打开歌词」。
+4. 歌词不匹配时，从同一菜单进入「设置…」，在「歌词」中选择「搜索歌词」并手动匹配。
+
+## English
+
+**Flowflow brings synced lyrics to your Mac desktop.** Follow songs from Apple Music, NetEase Cloud Music, or QQ Music with word-by-word highlighting, translations, and a preview of the next line. Turn off hover controls to click through the lyrics to the window behind them.
+
+[Download Flowflow 1.1.319](https://github.com/wi111im/Flowflow/releases/download/v1.1.319/Flowflow-1.1.319-macOS-arm64.zip) for Apple silicon Macs running macOS 15 or later. Unzip the archive, move Flowflow to Applications, and open it. Play a song, then click the Flowflow menu bar icon. Use the bar at the bottom of the player to show or hide desktop lyrics.
+
+Flowflow is an independent project and is not affiliated with the supported music services.
 
 ## 界面截图
 
@@ -22,18 +39,16 @@ Flowflow 是 macOS 上的悬浮歌词工具。它读取网易云音乐、QQ 音�
 
 ## 功能
 
-- 在播放器底部的快捷菜单中开关悬浮歌词。设置界面按歌词、窗口与界面、频谱和性能分类。
-
-- 显示当前歌词、下一句和翻译，并支持逐字高亮、轻微漂浮与发光效果。
-- 调整字体、字号、字重、颜色、透明度、位置和歌词时间；支持搜索和手动匹配歌词。
+- 自定义歌词位置、字体和颜色，开启逐字漂浮或发光效果。
+- 调整字号、字重、透明度和歌词时间，按歌曲保存时间偏移。
 - 通过悬浮歌词和状态栏进行播放控制，并跟随支持的播放器启动或退出。
 - 状态栏播放器可以拖到桌面上独立使用，滚动调整歌词区高度，当前句始终显示在歌词区顶部。
 - 歌词可以随鼓点闪动，播放器底部可以显示「极光」或「曲线」频谱。省资源模式下也能保留歌词同步和高亮。
-- **部分歌曲延迟自修改**：应用包含一份预设的歌曲歌词时间偏移表，具体条目见 `Resources/DefaultSongOffsets.plist`；也可在应用内针对歌曲自行调整。
+- 部分歌曲已预设歌词时间偏移，具体条目见 `Resources/DefaultSongOffsets.plist`。
 
 ## 运行与构建
 
-当前版本面向 Apple Silicon Mac，需要 macOS 15 或更高版本。播放信息来自已安装并运行的受支持播放器；在线歌词是否可用取决于歌曲和服务状态。
+Flowflow 是独立项目，与上述播放器及其运营方没有隶属或授权关系。播放信息来自已安装并运行的受支持播放器；在线歌词是否可用取决于歌曲和服务状态。
 
 从源码构建需要 Xcode 命令行工具和 Python 3：
 
