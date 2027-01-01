@@ -11,6 +11,7 @@ struct LyricPlaybackTimeline {
     private let lines: [LyricLine]
     private let indices: [LyricLine.ID: Int]
     private let latestEnds: [TimeInterval]
+    private let inheritedOwners: [LyricLine.ID: LyricLine.ID]
 
     init(_ lines: [LyricLine]) {
         self.lines = lines
@@ -18,8 +19,11 @@ struct LyricPlaybackTimeline {
         var ends = [TimeInterval]()
         ends.reserveCapacity(lines.count)
         var latestEnd = -TimeInterval.infinity
+        var hasSecondaryVoice = false
         for (index, line) in lines.enumerated() {
-            if indices[line.id] == nil { indices[line.id] = index }
+            let id = line.id
+            if indices[id] == nil { indices[id] = index }
+            if line.agent?.alignment == .flipped { hasSecondaryVoice = true }
             if let duration = line.duration, duration > 0 {
                 latestEnd = max(latestEnd, line.time + duration)
             }
@@ -27,6 +31,7 @@ struct LyricPlaybackTimeline {
         }
         self.indices = indices
         latestEnds = ends
+        inheritedOwners = hasSecondaryVoice ? Self.focusOwners(in: lines) : [:]
     }
 
     func index(for id: LyricLine.ID?) -> Int? {
@@ -69,18 +74,14 @@ struct LyricPlaybackTimeline {
             }
         }
         let focus = primary ?? secondary ?? latest
-        let id = focus.agent?.alignment == .flipped
-            ? inheritedFocusLyricID(for: focus, in: lines[..<start]) : focus.id
+        let focusID = focus.id
+        let id = focus.agent?.alignment == .flipped ? inheritedOwners[focusID] ?? focusID : focusID
         return LyricPlaybackPosition(highlightedLyricID: id, nextTransitionTime: boundary)
     }
 
-    /// Overlapping independent agents join the current Apple Music focus
-    /// group. They inherit its scroll owner instead of being promoted when
-    /// the line that opened the group finishes.
-    private func inheritedFocusLyricID(
-        for target: LyricLine,
-        in startedLyrics: ArraySlice<LyricLine>
-    ) -> LyricLine.ID {
+    /// A secondary voice keeps the scroll owner of its overlapping group.
+    /// Resolve each ID once in playback order, including duplicate IDs.
+    private static func focusOwners(in lines: [LyricLine]) -> [LyricLine.ID: LyricLine.ID] {
         typealias FocusEntry = (
             endTime: TimeInterval,
             ownerID: LyricLine.ID,
@@ -88,26 +89,26 @@ struct LyricPlaybackTimeline {
         )
         var overlappingEntries: [FocusEntry] = []
 
-        for line in startedLyrics {
+        var owners = [LyricLine.ID: LyricLine.ID]()
+        for line in lines {
             overlappingEntries.removeAll {
                 $0.endTime <= line.time
             }
 
+            let id = line.id
             let isPrimary = line.agent?.alignment != .flipped
             let ownerID: LyricLine.ID
             if isPrimary {
-                ownerID = line.id
+                ownerID = id
             } else if let primaryEntry = overlappingEntries.last(where: {
                 $0.isPrimary
             }) {
                 ownerID = primaryEntry.ownerID
             } else {
-                ownerID = overlappingEntries.last?.ownerID ?? line.id
+                ownerID = overlappingEntries.last?.ownerID ?? id
             }
 
-            if line.id == target.id {
-                return ownerID
-            }
+            if owners[id] == nil { owners[id] = ownerID }
 
             guard let duration = line.duration,
                   duration > 0 else {
@@ -122,6 +123,6 @@ struct LyricPlaybackTimeline {
             )
         }
 
-        return target.id
+        return owners
     }
 }

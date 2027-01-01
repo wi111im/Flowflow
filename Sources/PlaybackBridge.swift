@@ -103,7 +103,7 @@ struct SongOffsetStore {
     var progress = 0.0
     private var anchor = 0.0
     private var sampledAt = ProcessInfo.processInfo.systemUptime
-    private var rate = 1.0
+    private(set) var rate = 1.0
     private var lastTimestamp: Double?
     private var lastElapsed: Double?
     private var timestampAdjustment = 0.0
@@ -144,10 +144,15 @@ struct SongOffsetStore {
         let sameIdentity = previous?.name == title && previous?.artist == artist && previous?.albumName == album
         let reportedDuration = (snapshot.durationMicros ?? 0) / 1_000_000
         let duration = reportedDuration.isFinite && reportedDuration > 0 ? reportedDuration : (sameIdentity ? previous?.duration ?? 0 : 0)
-        let song = Song(id: "\(title)|\(artist)|\(album)|\(Int(duration))",
+        let song: Song
+        if let previous, sameIdentity && previous.duration == duration {
+            song = previous
+        } else {
+            song = Song(id: "\(title)|\(artist)|\(album)|\(Int(duration))",
                         name: title, artist: artist, albumName: album, duration: duration)
-        if previous != song { currentSong = song }
-        let sameSong = previous?.id == currentSong?.id
+            currentSong = song
+        }
+        let sameSong = previous?.id == song.id
         if !sameIdentity, let song = currentSong {
             loadingOffset = true
             offset = offsetStore.load(song)
@@ -203,7 +208,7 @@ struct SongOffsetStore {
             NSLog("Flowflow timeline corrected by %+.3fs from %@", lastCorrection, origin.rawValue)
         }
         anchor = corrected
-        isPlaying = nextPlaying
+        if isPlaying != nextPlaying { isPlaying = nextPlaying }
         rate = nextRate
         sampledAt = ProcessInfo.processInfo.systemUptime
         lastSampleOrigin = origin
@@ -274,7 +279,6 @@ struct SongOffsetStore {
     private var streamRevision = 0
     private var lastProbeAt = -Double.infinity
     private var observedPlaying = false
-    private var observedTitle: String?
     private(set) var currentOwnerIsSupported = false
     private var confirmations = [DispatchWorkItem]()
     var onSnapshot: ((RemoteSnapshot?, PlaybackSampleOrigin) -> Void)?
@@ -428,8 +432,7 @@ struct SongOffsetStore {
                     self.currentOwnerIsSupported = SupportedPlayers.contains(snapshot.bundleIdentifier)
                     if self.currentOwnerIsSupported {
                         if let playing = snapshot.playing { self.observedPlaying = playing }
-                        self.observedTitle = snapshot.title
-                    } else { self.observedPlaying = false; self.observedTitle = nil }
+                    } else { self.observedPlaying = false }
                     self.onSnapshot?(snapshot, .probe)
                 } else if String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
                     self.currentOwnerIsSupported = false
@@ -453,7 +456,7 @@ struct SongOffsetStore {
         retry?.cancel(); retry = nil
         confirmations.forEach { $0.cancel() }; confirmations.removeAll()
         lastProbeAt = -Double.infinity
-        observedPlaying = false; observedTitle = nil; currentOwnerIsSupported = false
+        observedPlaying = false; currentOwnerIsSupported = false
         healthTimer?.invalidate(); healthTimer = nil
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()

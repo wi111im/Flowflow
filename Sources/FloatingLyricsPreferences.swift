@@ -11,9 +11,6 @@ final class FloatingLyricsPreferences {
     static let defaultGlowRadius = 25.76665145985401
     static let textOpacityRange = 0.05...1.0
     static let lineSpacingRange = -8.0...18.0
-    static let backgroundOpacityRange = 0.2...1.0
-    static let backgroundBlurRange = 8.0...40.0
-    static let cornerRadiusRange = 0.0...28.0
 
     static let defaultFontScale = 0.8041457572992701
     static let defaultTextAlignment = FloatingLyricsTextAlignment.center
@@ -22,9 +19,6 @@ final class FloatingLyricsPreferences {
     static let defaultTextOpacity = 1.0
     static let defaultLineSpacing = 2.0
     static let defaultBackgroundStyle = FloatingLyricsBackgroundStyle.transparent
-    static let defaultBackgroundOpacity = 0.82
-    static let defaultBackgroundBlur = 24.0
-    static let defaultCornerRadius = 16.0
 
     private enum Key {
         static let showsTranslation = "floatingLyrics.showsTranslation"
@@ -41,9 +35,6 @@ final class FloatingLyricsPreferences {
         static let textOpacity = "floatingLyrics.textOpacity"
         static let lineSpacing = "floatingLyrics.lineSpacing"
         static let backgroundStyle = "floatingLyrics.backgroundStyle"
-        static let backgroundOpacity = "floatingLyrics.backgroundOpacity"
-        static let backgroundBlur = "floatingLyrics.backgroundBlur"
-        static let cornerRadius = "floatingLyrics.cornerRadius"
     }
 
     var showsTranslation: Bool {
@@ -76,8 +67,14 @@ final class FloatingLyricsPreferences {
         }
     }
 
-    var alignmentOrigin: FloatingLyricsTextAlignment?
+    var alignmentOrigin: CGFloat?
+    var displayedAlignment: CGFloat {
+        let target = textAlignment.fraction
+        guard let alignmentOrigin else { return target }
+        return alignmentOrigin + (target - alignmentOrigin) * alignmentProgress
+    }
     var alignmentProgress = 1.0
+    var movingPreset = false
 
     var textAlignment: FloatingLyricsTextAlignment {
         didSet {
@@ -120,24 +117,6 @@ final class FloatingLyricsPreferences {
     var backgroundStyle: FloatingLyricsBackgroundStyle {
         didSet {
             defaults.set(backgroundStyle.rawValue, forKey: Key.backgroundStyle)
-        }
-    }
-
-    var backgroundOpacity: Double {
-        didSet {
-            defaults.set(backgroundOpacity, forKey: Key.backgroundOpacity)
-        }
-    }
-
-    var backgroundBlur: Double {
-        didSet {
-            defaults.set(backgroundBlur, forKey: Key.backgroundBlur)
-        }
-    }
-
-    var cornerRadius: Double {
-        didSet {
-            defaults.set(cornerRadius, forKey: Key.cornerRadius)
         }
     }
 
@@ -196,21 +175,6 @@ final class FloatingLyricsPreferences {
         backgroundStyle = FloatingLyricsBackgroundStyle(
             rawValue: defaults.string(forKey: Key.backgroundStyle) ?? ""
         ) ?? Self.defaultBackgroundStyle
-        backgroundOpacity = Self.clampedValue(
-            defaults.object(forKey: Key.backgroundOpacity) as? Double,
-            fallback: Self.defaultBackgroundOpacity,
-            range: Self.backgroundOpacityRange
-        )
-        backgroundBlur = Self.clampedValue(
-            defaults.object(forKey: Key.backgroundBlur) as? Double,
-            fallback: Self.defaultBackgroundBlur,
-            range: Self.backgroundBlurRange
-        )
-        cornerRadius = Self.clampedValue(
-            defaults.object(forKey: Key.cornerRadius) as? Double,
-            fallback: Self.defaultCornerRadius,
-            range: Self.cornerRadiusRange
-        )
     }
 
     func reset() {
@@ -228,9 +192,6 @@ final class FloatingLyricsPreferences {
         textOpacity = Self.defaultTextOpacity
         lineSpacing = Self.defaultLineSpacing
         backgroundStyle = Self.defaultBackgroundStyle
-        backgroundOpacity = Self.defaultBackgroundOpacity
-        backgroundBlur = Self.defaultBackgroundBlur
-        cornerRadius = Self.defaultCornerRadius
     }
 
     private static func clampedValue(

@@ -17,14 +17,17 @@ enum LyricParser {
 
         let translatedLines = attachSecondaryLyrics(
             synchronizedSource: translatedYRC,
+            synchronizedSecondaryLines: parseYRC(translatedYRC),
             lineSynchronizedSource: translatedLRC,
             synchronizedOriginalLines: synchronizedLines,
             lineSynchronizedOriginalLines: lineSynchronizedLines,
             to: lines,
             kind: .translation
         )
+        let timedRomanization = parseYRC(romanizedYRC)
         let romanizedLines = attachSecondaryLyrics(
             synchronizedSource: romanizedYRC,
+            synchronizedSecondaryLines: timedRomanization,
             lineSynchronizedSource: romanizedLRC,
             synchronizedOriginalLines: synchronizedLines,
             lineSynchronizedOriginalLines: lineSynchronizedLines,
@@ -32,7 +35,7 @@ enum LyricParser {
             kind: .romanization
         )
         let annotatedLines = attachRomanizationTimings(
-            parseYRC(romanizedYRC),
+            timedRomanization,
             to: romanizedLines
         )
         return LyricDuetParser.apply(
@@ -176,19 +179,17 @@ enum LyricParser {
 
     private static func attachSecondaryLyrics(
         synchronizedSource: String,
+        synchronizedSecondaryLines: [LyricLine],
         lineSynchronizedSource: String,
         synchronizedOriginalLines: [LyricLine],
         lineSynchronizedOriginalLines: [LyricLine],
         to lines: [LyricLine],
         kind: SecondaryLyricKind
     ) -> [LyricLine] {
-        let synchronizedSecondaryLines = parseYRC(synchronizedSource)
         let synchronizedFallback = synchronizedSecondaryLines.isEmpty
             ? parseLRC(synchronizedSource)
             : synchronizedSecondaryLines
-        let lineSynchronizedSecondaryLines = parseLRC(
-            lineSynchronizedSource
-        )
+        let lineSynchronizedSecondaryLines = parseLRC(lineSynchronizedSource)
 
         let directlyAnnotatedLines = attachSecondaryLines(
             synchronizedFallback,

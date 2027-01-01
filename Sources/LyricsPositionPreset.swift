@@ -4,6 +4,13 @@ enum LyricsPositionPreset: String, CaseIterable, Identifiable {
     case topLeft, topCenter, topRight, centerLeft, center, centerRight, bottomLeft, bottomCenter, bottomRight
     var id: String { rawValue }
     static let selectionKey = "floatingLyrics.positionPreset"
+    var alignment: FloatingLyricsTextAlignment {
+        switch cell.0 {
+        case 0: .leading
+        case 2: .trailing
+        default: .center
+        }
+    }
     var title: String {
         switch self {
         case .topLeft: "左上角"

@@ -7,6 +7,8 @@ enum FloatingLyricsTextAlignment: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var fraction: CGFloat { self == .leading ? 0 : self == .center ? 0.5 : 1 }
+
     var title: String {
         switch self {
         case .leading: L10n.string("ui.desktop.floating_lyrics.alignment.leading")

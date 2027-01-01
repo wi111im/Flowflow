@@ -42,6 +42,17 @@ enum ArtworkLyricColor {
     private actor ArtworkCache {
         private var recent: (song: Song, data: Data)?
         private var pending: (song: Song, task: Task<Data?, Never>)?
+        private var colorTask: (data: Data, task: Task<(Double, Double, Double)?, Never>)?
+
+        func color(for data: Data) async -> (Double, Double, Double)? {
+            if let colorTask, colorTask.data == data { return await colorTask.task.value }
+            let task = Task.detached(priority: .utility) { () -> (Double, Double, Double)? in
+                guard let image = NSImage(data: data) else { return nil }
+                return dominantColor(image)
+            }
+            colorTask = (data, task)
+            return await task.value
+        }
 
         func load(_ song: Song) async -> Data? {
             if recent?.song == song { return recent?.data }
@@ -51,7 +62,10 @@ enum ArtworkLyricColor {
             let data = await task.value
             if pending?.song == song {
                 pending = nil
-                if let data { recent = (song, data) }
+                if let data {
+                    recent = (song, data)
+                    colorTask = nil
+                }
             }
             return data
         }
@@ -61,10 +75,11 @@ enum ArtworkLyricColor {
 
     static func load(for song: Song) async -> (Double, Double, Double)? {
         guard let data = await loadArtwork(for: song) else { return nil }
-        return await Task.detached(priority: .utility) {
-            guard let image = NSImage(data: data) else { return nil }
-            return dominantColor(image)
-        }.value
+        return await color(for: data)
+    }
+
+    static func color(for data: Data) async -> (Double, Double, Double)? {
+        await cache.color(for: data)
     }
 
     static func loadArtwork(for song: Song) async -> Data? {

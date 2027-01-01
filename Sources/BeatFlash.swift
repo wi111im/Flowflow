@@ -316,12 +316,13 @@ struct BeatBrightness: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let playing: Bool
     let resourceSaving: Bool
+    var visibility: Double = 1
 
     func body(content: Content) -> some View {
         if enabled && playing && !reduceMotion && !resourceSaving {
             let active = BeatFlash.shared.hasPulse
             TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !active)) { context in
-                let strength = BeatFlash.shared.strength(at: context.date) * brightness * 2
+                let strength = BeatFlash.shared.strength(at: context.date) * brightness * 2 * visibility
                 content.brightness(strength * 0.23)
                     .shadow(color: .white.opacity(strength * 0.44), radius: 7)
             }
@@ -337,6 +338,7 @@ private final class SpectrumAnalyzer: @unchecked Sendable {
     private let bands: [Range<Int>]
     private var window = [Float](repeating: 0, count: size)
     private var samples = [Float](repeating: 0, count: size)
+    private var windowed = [Float](repeating: 0, count: size)
     private var real = [Float](repeating: 0, count: size / 2)
     private var imaginary = [Float](repeating: 0, count: size / 2)
     private var power = [Float](repeating: 0, count: size / 2)
@@ -378,11 +380,20 @@ private final class SpectrumAnalyzer: @unchecked Sendable {
             // The stereo tap normally delivers one interleaved buffer.
             let values = data.assumingMemoryBound(to: Float.self)
             if firstChannels == 2 {
-                for frame in 0..<count {
-                    let index = frame * 2
-                    samples[cursor] = (values[index] + values[index + 1]) * 0.5
-                    cursor = (cursor + 1) % Self.size
+                // Only the latest FFT window is needed, even for oversized blocks.
+                let kept = min(count, Self.size)
+                let start = (cursor + count - kept) % Self.size
+                let tail = min(kept, Self.size - start)
+                let stereo = values + (count - kept) * 2
+                var half: Float = 0.5
+                samples.withUnsafeMutableBufferPointer { output in
+                    vDSP_vasm(stereo, 2, stereo + 1, 2, &half, output.baseAddress! + start, 1, vDSP_Length(tail))
+                    if kept > tail {
+                        let head = stereo + tail * 2
+                        vDSP_vasm(head, 2, head + 1, 2, &half, output.baseAddress!, 1, vDSP_Length(kept - tail))
+                    }
                 }
+                cursor = (start + kept) % Self.size
             } else {
                 for frame in 0..<count {
                     var sum: Float = 0
@@ -410,14 +421,29 @@ private final class SpectrumAnalyzer: @unchecked Sendable {
         framesSinceUpdate += count
         guard framesSinceUpdate >= interval else { return nil }
         framesSinceUpdate %= interval
-        for i in 0..<(Self.size / 2) {
-            let index = 2 * i
-            real[i] = samples[(cursor + index) % Self.size] * window[index]
-            imaginary[i] = samples[(cursor + index + 1) % Self.size] * window[index + 1]
+        // Reuse the scratch buffer for the real FFT. Splitting after the
+        // wrap keeps even and odd samples in order for odd-sized audio blocks.
+        samples.withUnsafeBufferPointer { input in
+            window.withUnsafeBufferPointer { weights in
+                windowed.withUnsafeMutableBufferPointer { output in
+                    let tail = Self.size - cursor
+                    vDSP_vmul(input.baseAddress! + cursor, 1, weights.baseAddress!, 1,
+                              output.baseAddress!, 1, vDSP_Length(tail))
+                    if cursor > 0 {
+                        vDSP_vmul(input.baseAddress!, 1, weights.baseAddress! + tail, 1,
+                                  output.baseAddress! + tail, 1, vDSP_Length(cursor))
+                    }
+                }
+            }
         }
         real.withUnsafeMutableBufferPointer { re in
             imaginary.withUnsafeMutableBufferPointer { im in
                 var split = DSPSplitComplex(realp: re.baseAddress!, imagp: im.baseAddress!)
+                windowed.withUnsafeBufferPointer { input in
+                    input.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: Self.size / 2) {
+                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(Self.size / 2))
+                    }
+                }
                 vDSP_fft_zrip(setup, &split, 1, 11, FFTDirection(FFT_FORWARD))
                 vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(Self.size / 2))
             }

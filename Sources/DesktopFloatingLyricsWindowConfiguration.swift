@@ -14,11 +14,6 @@ struct DesktopFloatingLyricsWindowConfiguration: NSViewRepresentable {
 }
 
 enum DesktopFloatingLyricsWindowMetrics {
-    static let defaultWidth: CGFloat = 420
-    static let defaultHeight: CGFloat = 132
-    static let minimumWidth: CGFloat = 300
-    static let minimumHeight: CGFloat = 112
-
     static func availableTextWidth(windowWidth: CGFloat, inset: CGFloat) -> CGFloat {
         max(1, windowWidth - 2 * inset)
     }
@@ -73,18 +68,18 @@ private final class DesktopFloatingLyricsWindowConfigurationView: NSView {
             return
         }
         // Do not interrupt a drag when the pointer moves off the text.
-        guard NSEvent.pressedMouseButtons == 0 else { return }
+        guard NSEvent.pressedMouseButtons == 0 || !hovering else { return }
         let pointer = NSEvent.mouseLocation
         // Both hit regions are inside the window. Most pointer checks can skip
         // walking the SwiftUI/AppKit view tree entirely.
         let mayHit = window.isVisible && window.frame.insetBy(dx: -2, dy: -2).contains(pointer)
         let overInk = mayHit && DesktopFloatingLyricsInkHitView.containsInk(
             in: window.contentView, screenPoint: pointer, window: window)
-        let overControl = mayHit && DesktopHoverControlView.containsControl(
+        let overControl = hovering && mayHit && !overInk && DesktopHoverControlView.containsControl(
             in: window.contentView, screenPoint: pointer, window: window)
-        let nextHover = controlsEnabled && (overInk || overControl)
+        let nextHover = overInk || overControl
         if nextHover != hovering { hovering = nextHover; onHoverChange?(nextHover) }
-        let ignoresMouseEvents = !(overInk || overControl)
+        let ignoresMouseEvents = !nextHover
         if window.ignoresMouseEvents != ignoresMouseEvents { window.ignoresMouseEvents = ignoresMouseEvents }
         if window.acceptsMouseMovedEvents == ignoresMouseEvents { window.acceptsMouseMovedEvents = !ignoresMouseEvents }
     }

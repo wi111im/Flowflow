@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 enum LyricsFontWeight: String, CaseIterable, Identifiable {
@@ -23,17 +22,6 @@ enum LyricsFontWeight: String, CaseIterable, Identifiable {
     }
 
     var swiftUIWeight: Font.Weight {
-        switch self {
-        case .light: .light
-        case .regular: .regular
-        case .medium: .medium
-        case .semibold: .semibold
-        case .bold: .bold
-        case .heavy: .heavy
-        }
-    }
-
-    var appKitWeight: NSFont.Weight {
         switch self {
         case .light: .light
         case .regular: .regular

@@ -31,16 +31,73 @@ struct LyricScreenOrder: Equatable {
     var offset: CGSize
     var active = false
     var visibilityTransition = false
+    var layout: FloatingLyricLayout?
+    @ObservationIgnored private var activeLineChanges = 0
+    var changingLine: Bool { activeLineChanges > 0 }
+    var pendingExit: (() -> Void)?
+    var duration: TimeInterval = 1
     var screenCenter: CGFloat = 0
     var entering = true
     var rightFirst = false
     var centerFirst = false
     init(progress: Double, offset: CGSize) { self.progress = progress; self.offset = offset }
+
+    func updateLayout(_ next: FloatingLyricLayout, animated: Bool, showsNextLine: Bool) {
+        guard animated, let previous = layout,
+              previous.currentLine?.id != next.currentLine?.id ||
+              previous.showsDots != next.showsDots ||
+              previous.showsSongInformation != next.showsSongInformation ||
+              (showsNextLine && previous.nextLine?.id != next.nextLine?.id) else {
+            layout = next
+            return
+        }
+        // The row, focus and fade animations have different curves. Wait for
+        // the entire transaction, including any outgoing row still on screen.
+        activeLineChanges += 1
+        var transaction = Transaction()
+        transaction.addAnimationCompletion(criteria: .removed) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeLineChanges -= 1
+                guard !self.changingLine else { return }
+                let exit = self.pendingExit
+                self.pendingExit = nil
+                exit?()
+            }
+        }
+        withTransaction(transaction) { layout = next }
+    }
 }
 
 enum CharacterScreenTransition {
     static let pauseDelay: TimeInterval = 5
-    static let duration: TimeInterval = 1.0
+    // Keep the original one-second motion for short phrases. Each additional
+    // word or character adds travel time instead of compressing the stagger.
+    static func duration(for unitCount: Int) -> TimeInterval {
+        let extra = Double(max(0, unitCount - 6))
+        return 1 + 0.055 * extra
+    }
+
+    struct Placement {
+        let travel: Double
+        let opacity: Double
+    }
+
+    static func placement(_ progress: Double, distanceFromEdge fraction: Double,
+                          entering: Bool, duration: TimeInterval) -> Placement {
+        guard duration > 1 else {
+            return Placement(travel: travelProgress(progress, distanceFromEdge: fraction, entering: entering),
+                             opacity: 1)
+        }
+        // The same local clock runs backwards on exit. A reversal reuses the
+        // original curve and position, so a word never jumps to a new path.
+        let phase = min(1, max(0, progress * duration - fraction * (duration - 1)))
+        let travel = entering
+            ? 0.84 * (1 - pow(1 - phase, 3)) + 0.16 * progress
+            : 1 - (0.12 * (1 - progress) + 0.88 * pow(1 - phase, 3))
+        return Placement(travel: travel, opacity: opacity(at: phase))
+    }
+
     static func travelProgress(_ progress: Double, index: Int, total: Int, rightFirst: Bool = false, centerFirst: Bool = false, entering: Bool = true) -> Double {
         let fraction = orderFraction(index: index, total: total, rightFirst: rightFirst, centerFirst: centerFirst)
         return travelProgress(progress, distanceFromEdge: fraction, entering: entering)
@@ -101,7 +158,9 @@ enum PlayerReturnTarget {
     private(set) var panel: UnconstrainedLyricsPanel?
     private(set) var isVisible = false
     private var autoHidden = false
-    var isShowingLyrics: Bool { isVisible && !autoHidden }
+    var wantsLyricsVisible: Bool { isVisible && !autoHidden }
+    var isShowingLyrics: Bool { wantsLyricsVisible || screenMotion.pendingExit != nil }
+    var lyricsActionTitle: String { wantsLyricsVisible ? "关闭歌词" : "打开歌词" }
     private var pendingPause: DispatchWorkItem?
     private var lastPlaying: Bool?
     private(set) var detached = false
@@ -191,15 +250,14 @@ enum PlayerReturnTarget {
         if adjusted != panel.frame { panel.setFrame(adjusted, display: true) }
     }
 
-    func openPlayer(model: DesktopAppModel, source: NSWindow, handle: PlayerHandlePanel) {
+    func openPlayer(model: DesktopAppModel, source: NSWindow, handle: PlayerHandlePanel,
+                    onComplete: (() -> Void)? = nil) {
         guard !detached else { playerPanel?.orderFrontRegardless(); return }
         let visible = source.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? source.frame
         let seed = handle.openingRect
         let tint = NSColor(handle.tint)
-        let screenHeight = visible.height
-        let minimum = LyricsPanelSizing.minimumLyricsHeight
-        let height = min(LyricsPanelSizing.maximumLyricsHeight, max(minimum, screenHeight - LyricsPanelSizing.playerChromeHeight - LyricsPanelSizing.handleSpace),
-                         max(minimum, UserDefaults.standard.object(forKey: "player.lyricsHeight") as? CGFloat ?? 145))
+        // Start each detachment with the song header and two lyric lines.
+        let height = LyricsPanelSizing.minimumLyricsHeight
         UserDefaults.standard.set(Double(height), forKey: "player.lyricsHeight")
         compactPlayer = false
         let panel = PlayerPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: LyricsPanelSizing.playerChromeHeight + height),
@@ -212,7 +270,8 @@ enum PlayerReturnTarget {
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let hosting = NSHostingView(rootView: TrayMenu(standalone: true, model: model, handle: panel.handle))
+        let hosting = PlayerTouchView(rootView: TrayMenu(standalone: true, model: model, handle: panel.handle))
+        hosting.trackTouches(for: panel.handle)
         hosting.sizingOptions = []
         hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
         hosting.autoresizingMask = [.width, .height]
@@ -244,6 +303,7 @@ enum PlayerReturnTarget {
               let layer = container.layer else {
             panel.orderFrontRegardless()
             panel.handle.attach(to: panel)
+            if panel.isVisible { onComplete?() }
             return
         }
         let duration = 0.36
@@ -295,7 +355,7 @@ enum PlayerReturnTarget {
             panel.hasShadow = true
             panel.ignoresMouseEvents = false
             panel.handle.attach(to: panel)
-            panel.handle.finishSwitch()
+            panel.handle.finishSwitch(onComplete: onComplete)
         }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
@@ -306,7 +366,7 @@ enum PlayerReturnTarget {
         }
     }
 
-    func returnPlayerToStatusBar() {
+    func returnPlayerToStatusBar(onComplete: (() -> Void)? = nil) {
         guard detached else { return }
         let closing = playerPanel
         StatusBarController.shared.setDetachedStatusIconHidden(false)
@@ -332,7 +392,7 @@ enum PlayerReturnTarget {
         model?.setPlayerVisible(false)
         DispatchQueue.main.async {
             guard !self.detached else { return }
-            StatusBarController.shared.restoreStatusPopup()
+            StatusBarController.shared.restoreStatusPopup(onComplete: onComplete)
         }
         if restoreLyrics { show() }
     }
@@ -358,6 +418,7 @@ enum PlayerReturnTarget {
     private let presetOffsetXKey = "floatingLyrics.presetOffsetX"
     private let presetCenterKey = "floatingLyrics.presetCenterOffset"
     private let presetOffsetYKey = "floatingLyrics.presetOffsetY"
+    private let pendingPlacementKey = "floatingLyrics.pendingPresetPlacement"
 
     private func visibleInk(in panel: NSWindow) -> NSRect? {
         if let ink = DesktopFloatingLyricsInkHitView.inkBounds(in: panel.contentView, window: panel) {
@@ -390,6 +451,17 @@ enum PlayerReturnTarget {
     }
 
     func applyPositionPreset(_ preset: LyricsPositionPreset) {
+        if !wantsLyricsVisible || panel?.isVisible != true {
+            // A closed panel has no live text bounds. Save the choice now and
+            // calculate its anchor from the next lyrics before showing them.
+            cancelScheduledPresetReposition()
+            pendingPreset = nil
+            pendingAlignment = nil
+            savePreset(preset, centerOffset: nil)
+            applyAlignment(preset.alignment, animate: true)
+            model?.settings.floatingLyrics.movingPreset = alignmentLink != nil
+            return
+        }
         if transitionFrame != nil { pendingPreset = preset; return }
         refreshPresetFrames()
         guard let panel, model != nil,
@@ -399,32 +471,72 @@ enum PlayerReturnTarget {
         let oldInk = panel.convertToScreen(originalInk)
         let offset = CGSize(width: oldInk.minX - projectedInk.minX,
                             height: oldInk.minY - projectedInk.minY)
-        let alignment: FloatingLyricsTextAlignment
-        switch preset.cell.0 {
-        case 0: alignment = .leading
-        case 2: alignment = .trailing
-        default: alignment = .center
-        }
+        let reference = preset.verticalReference(screen: screen.frame, visible: screen.visibleFrame)
+        savePreset(preset, centerOffset: target.midY - reference)
+        moveToPreset(target, animated: true, initialOffset: offset, newAlignment: preset.alignment)
+    }
+
+    private func savePreset(_ preset: LyricsPositionPreset, centerOffset: CGFloat?) {
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: presetOffsetXKey)
         defaults.removeObject(forKey: presetOffsetYKey)
+        defaults.set(centerOffset.map(Double.init), forKey: presetCenterKey)
+        defaults.set(centerOffset == nil, forKey: pendingPlacementKey)
+        defaults.set(preset.rawValue, forKey: LyricsPositionPreset.selectionKey)
+    }
+
+    private var deferredPreset: LyricsPositionPreset? {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: pendingPlacementKey) else { return nil }
+        return LyricsPositionPreset(rawValue: defaults.string(forKey: LyricsPositionPreset.selectionKey) ?? "")
+    }
+
+    private func preparePendingPreset(_ layout: FloatingLyricLayout) {
+        guard let preset = deferredPreset,
+              let panel, let hosting = hostingView, let prefs = model?.settings.floatingLyrics,
+              let screen = panel.screen ?? NSScreen.main else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            screenMotion.layout = layout
+        }
+        ensureLyricsWidth(layout.requiredWidth(prefs), alignment: prefs.textAlignment)
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+        refreshPresetFrames()
+        guard var target = cachedPresetFrames[preset] else { return }
+        let defaults = UserDefaults.standard
         let reference = preset.verticalReference(screen: screen.frame, visible: screen.visibleFrame)
         defaults.set(Double(target.midY - reference), forKey: presetCenterKey)
-        defaults.set(preset.rawValue, forKey: LyricsPositionPreset.selectionKey)
-        moveToPreset(target, animated: true, initialOffset: offset, newAlignment: alignment)
+        defaults.removeObject(forKey: pendingPlacementKey)
+        target.origin.x += CGFloat(defaults.double(forKey: presetOffsetXKey))
+        target.origin.y += CGFloat(defaults.double(forKey: presetOffsetYKey))
+        moveToPreset(target, animated: false)
     }
 
     private var pendingAlignment: FloatingLyricsTextAlignment?
 
     func applyTextAlignment(_ alignment: FloatingLyricsTextAlignment) {
-        guard let prefs = model?.settings.floatingLyrics else { return }
         if transitionFrame != nil {
             pendingAlignment = alignment
             return
         }
-        guard prefs.textAlignment != alignment else { return }
-        let previous = prefs.textAlignment
-        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && model?.resourceSaving != true
+        applyAlignment(alignment, animate: true)
+        if alignmentLink == nil { model?.settings.floatingLyrics.movingPreset = false }
+    }
+
+    private let presetDuration: TimeInterval = 0.72
+    private var alignmentLink: CADisplayLink?
+    private var alignmentStarted: CFTimeInterval = 0
+
+    private func applyAlignment(_ alignment: FloatingLyricsTextAlignment, animate: Bool) {
+        guard let prefs = model?.settings.floatingLyrics else { return }
+        guard prefs.textAlignment != alignment || !animate else { return }
+        let previous = prefs.displayedAlignment
+        alignmentLink?.invalidate()
+        alignmentLink = nil
+        let animate = animate && previous != alignment.fraction &&
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && model?.resourceSaving != true
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -433,14 +545,33 @@ enum PlayerReturnTarget {
             prefs.textAlignment = alignment
         }
         guard animate else { return }
-        DispatchQueue.main.async {
-            guard prefs.textAlignment == alignment, prefs.alignmentOrigin == previous else { return }
-            withAnimation(.linear(duration: 0.8)) {
-                prefs.alignmentProgress = 1
-            } completion: {
-                if prefs.textAlignment == alignment && prefs.alignmentProgress == 1 {
-                    prefs.alignmentOrigin = nil
-                }
+        guard let screen = panel?.screen ?? NSScreen.main else {
+            prefs.alignmentOrigin = nil
+            prefs.alignmentProgress = 1
+            return
+        }
+        alignmentStarted = CACurrentMediaTime()
+        let link = screen.displayLink(target: self, selector: #selector(advanceAlignment(_:)))
+        let fps = UserDefaults.standard.object(forKey: "animation.targetFPS") as? Double ?? AnimationFrameRate.defaultValue
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 5, maximum: 165,
+            preferred: Float(1 / AnimationFrameRate.interval(fps)))
+        alignmentLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func advanceAlignment(_ link: CADisplayLink) {
+        guard link === alignmentLink, let prefs = model?.settings.floatingLyrics else {
+            link.invalidate()
+            return
+        }
+        let t = min(1, max(0, (link.targetTimestamp - alignmentStarted) / presetDuration))
+        prefs.alignmentProgress = t * t * (3 - 2 * t)
+        if t == 1 {
+            prefs.alignmentOrigin = nil
+            link.invalidate()
+            alignmentLink = nil
+            if transitionFrame == nil || screenMotion.visibilityTransition {
+                prefs.movingPreset = false
             }
         }
     }
@@ -481,7 +612,7 @@ enum PlayerReturnTarget {
             self.pendingPresetReposition = nil
             // A transition temporarily expands the panel and moves its hosting view.
             // Measure only after its final frame has been restored.
-            guard self.transitionFrame == nil else { return }
+            guard self.transitionFrame == nil, self.wantsLyricsVisible else { return }
             self.captureReferencePositionIfNeeded()
             self.refreshPresetFrames(restoring: true)
             self.repositionSelectedPreset()
@@ -589,7 +720,7 @@ enum PlayerReturnTarget {
         guard let panel, let hosting = hostingView,
               animated, panel.isVisible, isVisible, !autoHidden,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            if let newAlignment { model?.settings.floatingLyrics.textAlignment = newAlignment }
+            if let newAlignment { applyAlignment(newAlignment, animate: false) }
             if let panel { panel.setFrame(target, display: true); DesktopFloatingLyricsFramePersistence.save(target, window: panel, clearPreset: false) }
             return
         }
@@ -602,9 +733,8 @@ enum PlayerReturnTarget {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             if let newAlignment, let preferences = model?.settings.floatingLyrics {
-                preferences.alignmentOrigin = nil
-                preferences.alignmentProgress = 1
-                preferences.textAlignment = newAlignment
+                preferences.movingPreset = true
+                applyAlignment(newAlignment, animate: true)
             }
         }
         // Move the whole lyric stack with a single transform. Preserve its starting
@@ -616,20 +746,23 @@ enum PlayerReturnTarget {
         hosting.layoutSubtreeIfNeeded()
         hosting.displayIfNeeded()
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.72
+            context.duration = presetDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrame(target, display: true)
         } completionHandler: { [weak self, weak panel] in
             MainActor.assumeIsolated {
                 guard let self, let panel, self.generation == token else { return }
                 self.transitionFrame = nil
-                panel.ignoresMouseEvents = false
                 DesktopFloatingLyricsFramePersistence.save(target, window: panel, clearPreset: false)
                 self.refreshPresetFrames()
                 self.applyPendingAlignment()
                 if let pending = self.pendingPreset {
                     self.pendingPreset = nil
                     self.applyPositionPreset(pending)
+                }
+                if self.transitionFrame == nil, self.alignmentLink == nil,
+                   let prefs = self.model?.settings.floatingLyrics {
+                    prefs.movingPreset = false
                 }
                 if let (width, alignment) = self.pendingWidth {
                     self.pendingWidth = nil
@@ -674,7 +807,8 @@ enum PlayerReturnTarget {
             initial.size.width = min(screen.width, 800)
         }
         let panel = UnconstrainedLyricsPanel(contentRect: initial,
-            styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.ignoresMouseEvents = true
         panel.title = "悬浮歌词"
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
@@ -710,10 +844,13 @@ enum PlayerReturnTarget {
         if lastPlaying == false { schedulePause() }
     }
 
+    @objc func toggleLyrics() {
+        if wantsLyricsVisible { hide() } else { show() }
+    }
+
     private func hide() {
         pendingPause?.cancel(); pendingPause = nil
         isVisible = false; autoHidden = false
-        model?.setLyricsVisible(false)
         animateCharacters(entering: false) {}
     }
 
@@ -736,7 +873,6 @@ enum PlayerReturnTarget {
             MainActor.assumeIsolated {
                 guard let self, self.lastPlaying == false, self.isVisible else { return }
                 self.pendingPause = nil; self.autoHidden = true
-                self.model?.setLyricsVisible(false)
                 self.animateCharacters(entering: false) {}
             }
         }
@@ -745,18 +881,42 @@ enum PlayerReturnTarget {
     }
 
     private func animateCharacters(entering: Bool, completion: @escaping () -> Void) {
-        guard let panel, model != nil, let hosting = hostingView, let normalContainer else { completion(); return }
+        guard let panel, let model, let hosting = hostingView, let normalContainer else { completion(); return }
+        // Finish the old exit before opening at a newly selected position.
+        // Reversing that exit would expose the previous screen coordinates.
+        if entering, deferredPreset != nil,
+           screenMotion.pendingExit != nil || (screenMotion.visibilityTransition && visibilityTarget == 0) {
+            return
+        }
+        if entering, screenMotion.pendingExit != nil {
+            // The panel never left the screen. Resume normal playback in place.
+            screenMotion.pendingExit = nil
+            completion()
+            return
+        }
+        if !entering, screenMotion.changingLine, !screenMotion.visibilityTransition {
+            screenMotion.pendingExit = { [weak self] in
+                self?.animateCharacters(entering: false, completion: completion)
+            }
+            return
+        }
+        if !entering { model.setLyricsVisible(false) }
         generation += 1
         visibilityLink?.invalidate()
         visibilityLink = nil
         visibilityCompletion = nil
         // Finish any preset relocation before starting a visibility transition.
         if !screenMotion.visibilityTransition, let frame = transitionFrame {
+            model.settings.floatingLyrics.movingPreset = alignmentLink != nil
+            panel.ignoresMouseEvents = true
             panel.setFrame(frame, display: false)
             hosting.frame = normalContainer.bounds
             hosting.autoresizingMask = [.width, .height]
             transitionFrame = nil
         }
+        let layout = (entering ? nil : screenMotion.layout)
+            ?? FloatingLyricLayout(model: model, time: model.player.estimatedProgress())
+        if entering && transitionFrame == nil { preparePendingPreset(layout) }
         guard let activeScreen = (panel.screen ?? NSScreen.main)?.frame,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             if let frame = transitionFrame {
@@ -765,6 +925,7 @@ enum PlayerReturnTarget {
                 hosting.autoresizingMask = [.width, .height]
                 transitionFrame = nil
             }
+            screenMotion.layout = entering ? layout : nil
             screenMotion.active = false; screenMotion.visibilityTransition = false; screenMotion.progress = 1
             if entering { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
             completion(); return
@@ -772,11 +933,17 @@ enum PlayerReturnTarget {
         if transitionFrame == nil {
             let frame = panel.frame
             let distance = CharacterScreenTransition.travelDistance
+            // A reversal reuses the layout until the final frame. On exit keep
+            // the row already on screen, even if a new transport sample arrived.
+            let prefs = model.settings.floatingLyrics
+            let duration = layout.visibilityDuration(showsNextLine: prefs.showsNextLine, showsTranslation: prefs.showsTranslation)
             // Reserve only the local travel path. AppKit and SwiftUI use opposite Y axes.
             let bounds = frame.union(frame.offsetBy(dx: 0, dy: -distance))
             var preparation = Transaction(animation: nil)
             preparation.disablesAnimations = true
             withTransaction(preparation) {
+                screenMotion.layout = layout
+                screenMotion.duration = duration
                 screenMotion.visibilityTransition = true
                 screenMotion.offset = CGSize(width: 0, height: distance)
                 screenMotion.screenCenter = activeScreen.midX - frame.minX
@@ -817,7 +984,7 @@ enum PlayerReturnTarget {
             link.invalidate()
             return
         }
-        let elapsed = max(0, link.targetTimestamp - visibilityStarted) / CharacterScreenTransition.duration
+        let elapsed = max(0, link.targetTimestamp - visibilityStarted) / screenMotion.duration
         let distance = abs(visibilityTarget - visibilityOrigin)
         let step = min(elapsed, distance)
         let finished = step >= distance
@@ -843,6 +1010,7 @@ enum PlayerReturnTarget {
         var cleanup = Transaction(animation: nil)
         cleanup.disablesAnimations = true
         withTransaction(cleanup) {
+            if !entering { self.screenMotion.layout = nil }
             self.screenMotion.active = false
             self.screenMotion.visibilityTransition = false
             self.screenMotion.progress = 1
@@ -856,18 +1024,20 @@ enum PlayerReturnTarget {
         CATransaction.commit()
         completion?()
         self.applyPendingAlignment()
-        if entering, let pending = self.pendingPreset {
+        if let pending = self.pendingPreset {
             self.pendingPreset = nil
-            self.refreshPresetFrames()
             self.applyPositionPreset(pending)
+        }
+        if !entering && wantsLyricsVisible {
+            model?.setLyricsVisible(true)
+            animateCharacters(entering: true) {}
         }
     }
 
     func prepareToTerminate(_ completion: @escaping () -> Void) -> Bool {
         pendingPause?.cancel(); pendingPause = nil
-        guard isVisible, !autoHidden, panel != nil else { return false }
+        guard isShowingLyrics, panel != nil else { return false }
         isVisible = false
-        model?.setLyricsVisible(false)
         animateCharacters(entering: false, completion: completion)
         return true
     }

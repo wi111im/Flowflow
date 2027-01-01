@@ -23,7 +23,9 @@ enum InterfaceAppearance: String, CaseIterable, Identifiable {
     }
     @MainActor static func apply() {
         let mode = Self(rawValue: UserDefaults.standard.string(forKey: "interface.appearance") ?? "") ?? .system
-        NSApp.appearance = mode == .system ? nil : NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+        let appearance: NSAppearance.Name? = mode == .system ? nil : mode == .dark ? .darkAqua : .aqua
+        guard NSApp.appearance?.name != appearance else { return }
+        NSApp.appearance = appearance.flatMap { NSAppearance(named: $0) }
     }
 }
 
@@ -436,7 +438,7 @@ private final class TrayPopupPanel: NSPanel {
         guard let model else { return }
         NSApp.setActivationPolicy(.regular)
         if settings == nil {
-            settings = makeWindow(title: "Flowflow 设置", size: NSSize(width: 470, height: 610),
+            settings = makeWindow(title: "Flowflow 设置", size: NSSize(width: 680, height: 550),
                                   content: PreferencesView(model: model))
         }
         guard let settings else { return }
@@ -454,7 +456,7 @@ private final class TrayPopupPanel: NSPanel {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func restoreStatusPopup() {
+    func restoreStatusPopup(onComplete: (() -> Void)? = nil) {
         guard !FloatingLyricsWindowController.shared.detached else { return }
         item.isVisible = true
         popover.handle.restoreFullMenu()
@@ -465,7 +467,7 @@ private final class TrayPopupPanel: NSPanel {
                 guard let self, !FloatingLyricsWindowController.shared.detached, !self.popover.isShown else { return }
                 if let button = self.item.button,
                    attempt == 29 || (button.window?.isVisible == true && !button.bounds.isEmpty) {
-                    self.popover.handle.focusAfterSwitch()
+                    self.popover.handle.focusAfterSwitch(onComplete: onComplete)
                     self.popover.show(under: button)
                     return
                 }
@@ -487,8 +489,13 @@ private final class TrayPopupPanel: NSPanel {
     fileprivate func handleMenu(standalone: Bool) -> NSMenu {
         let menu = NSMenu()
         let title = standalone ? "放回状态栏" : "独立窗口"
-        let action = standalone ? #selector(returnPlayerToStatusBar) : #selector(openIndependentWindow)
+        let action = standalone ? #selector(returnPlayerToStatusBar) : #selector(openIndependentWindowFromMenu)
         menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        if !standalone {
+            let lyrics = FloatingLyricsWindowController.shared
+            menu.addItem(withTitle: lyrics.lyricsActionTitle, action: #selector(FloatingLyricsWindowController.toggleLyrics),
+                         keyEquivalent: "").target = lyrics
+        }
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Flowflow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
@@ -499,10 +506,15 @@ private final class TrayPopupPanel: NSPanel {
         FloatingLyricsWindowController.shared.returnPlayerToStatusBar()
     }
 
-    @objc fileprivate func openIndependentWindow() {
+    @objc private func openIndependentWindowFromMenu() {
+        openIndependentWindow(onComplete: nil)
+    }
+
+    fileprivate func openIndependentWindow(onComplete: (() -> Void)?) {
         guard let model else { return }
         popover.handle.blurForSwitch()
-        FloatingLyricsWindowController.shared.openPlayer(model: model, source: popover, handle: popover.handle)
+        FloatingLyricsWindowController.shared.openPlayer(model: model, source: popover, handle: popover.handle,
+                                                         onComplete: onComplete)
         popover.performClose(nil)
     }
 
@@ -531,46 +543,6 @@ private final class TrayPopupPanel: NSPanel {
         if notification.object as? NSWindow === settings {
             NSApp.setActivationPolicy(.accessory)
         }
-    }
-}
-
-private struct TrayHoverHighlight: ViewModifier {
-    var isPressed = false
-    var bordered = false
-    @State private var isHovered = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        let highlighted = isHovered && isEnabled
-        let fillOpacity: Double = !isEnabled ? 0 : isPressed ? 0.22
-            : highlighted ? (colorScheme == .dark ? 0.15 : 0.09) : bordered ? 0.07 : 0
-        content
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(fillOpacity))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(highlighted ? 0.42 : 0), lineWidth: 1)
-                    }
-                    .shadow(color: Color.accentColor.opacity(highlighted ? 0.20 : 0), radius: 6)
-                    .allowsHitTesting(false)
-            }
-            .opacity(isEnabled ? 1 : 0.45)
-            .onHover { isHovered = $0 }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: highlighted)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: isPressed)
-    }
-}
-
-private struct TrayHoverButtonStyle: ButtonStyle {
-    var bordered = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.modifier(TrayHoverHighlight(isPressed: configuration.isPressed, bordered: bordered))
     }
 }
 
@@ -977,12 +949,12 @@ private struct NetEaseFavoriteButton: View {
             favorite = nil
             displayedFavorite = false
             message = nil
-            guard supported, songID != nil else { displayedFavorite = false; return }
+            guard supported, songID != nil else { return }
             while !Task.isCancelled {
                 if !busy {
                     let value = await Task.detached { NetEaseFavorite.read() }.value
                     guard !Task.isCancelled else { return }
-                    favorite = value
+                    if favorite != value { favorite = value }
                 }
                 try? await Task.sleep(for: .seconds(1.5))
             }
@@ -1209,33 +1181,47 @@ private struct StatusHandleMenu: View {
     let state: HandleState
     let standalone: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let dismiss: () -> Void
 
+    static func size(standalone: Bool) -> NSSize {
+        NSSize(width: 122, height: standalone ? 92 : 116)
+    }
+
     var body: some View {
+        let size = Self.size(standalone: standalone)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(menu.items, id: \.self) { item in
                 if item.isSeparatorItem {
                     Divider().padding(.horizontal, 9).padding(.vertical, 3)
                 } else {
+                    let togglesLyrics = item.action == #selector(FloatingLyricsWindowController.toggleLyrics)
+                    let title = togglesLyrics ? FloatingLyricsWindowController.shared.lyricsActionTitle : item.title
                     Button {
-                        dismiss()
+                        if !togglesLyrics { dismiss() }
                         if let action = item.action {
                             NSApp.sendAction(action, to: item.target, from: item)
                         }
                     } label: {
-                        Text(item.title)
+                        ZStack(alignment: .leading) {
+                            Text(title)
+                                .id(title)
+                                .transition(.opacity)
+                        }
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: title)
                             .font(.system(size: 14, weight: .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 9)
                             .frame(height: 24)
                             .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(title)
                     .buttonStyle(StatusHandleMenuStyle(tint: state.tint))
                 }
             }
         }
         .padding(6)
-        .frame(width: 122, height: 92)
+        .frame(width: size.width, height: size.height)
         .background {
             if standalone {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -1245,13 +1231,10 @@ private struct StatusHandleMenu: View {
     }
 }
 
-private struct StatusHandleMenuStyle: ButtonStyle {
-    let tint: Color
-    @State private var hovered = false
-
+private extension Color {
     // Choose the higher contrast foreground for the opaque song-colored selection.
-    private var selectionText: Color {
-        guard let rgb = NSColor(tint).usingColorSpace(.sRGB) else { return .primary }
+    var contrastingForeground: Color {
+        guard let rgb = NSColor(self).usingColorSpace(.sRGB) else { return .primary }
         func linear(_ value: CGFloat) -> CGFloat {
             value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
@@ -1259,20 +1242,54 @@ private struct StatusHandleMenuStyle: ButtonStyle {
             + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
         return luminance > 0.179 ? .black : .white
     }
+}
+
+private struct StatusHandleMenuStyle: ButtonStyle {
+    let tint: Color
+    @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(hovered ? selectionText : .primary)
+            .foregroundStyle(hovered ? tint.contrastingForeground : .primary)
             .background(hovered ? tint : .clear, in: RoundedRectangle(cornerRadius: 5))
             .opacity(configuration.isPressed ? 0.75 : 1)
             .onHover { hovered = $0 }
     }
 }
 
+// Resting fingers can outlast a scroll phase. Observe contacts on both
+// surfaces so lifting the fingers, rather than a pause, releases the player.
+final class PlayerTouchView<Content: View>: NSHostingView<Content> {
+    weak var handle: PlayerHandlePanel?
+
+    func trackTouches(for handle: PlayerHandlePanel) {
+        self.handle = handle
+        allowedTouchTypes.insert(.indirect)
+        wantsRestingTouches = true
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        handle?.trackpadContactChanged(true)
+        super.touchesBegan(with: event)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        handle?.trackpadContactChanged(!event.touches(matching: .touching, in: self).isEmpty)
+        super.touchesEnded(with: event)
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        handle?.trackpadContactChanged(false, cancelled: true)
+        super.touchesCancelled(with: event)
+    }
+}
+
 @MainActor final class PlayerHandlePanel: NSPanel {
     private let standalone: Bool
     private let state = HandleState()
-    func setTint(_ color: Color) { state.tint = color }
+    func setTint(_ color: Color) {
+        if state.tint != color { state.tint = color }
+    }
     var tint: Color { state.tint }
     var openingRect: NSRect {
         NSRect(x: frame.midX - 26, y: frame.maxY - 31, width: 52, height: 30)
@@ -1289,8 +1306,13 @@ private struct StatusHandleMenuStyle: ButtonStyle {
     private var phasedScroll = false
     private var preciseScroll = false
     private var switchConfirmedAtRelease = false
+    private var switchThresholdActive = false
+    private var trackpadContact = false
+    private var returnReleasedAt: TimeInterval = 0
     private var cancelMonitor: Any?
-    private var scrollVelocity: CGFloat = 0
+    private var wheelArmed = false
+    private var wheelCanSwitch = false
+    private var momentumActive = false
     private var scrollDistance: CGFloat = 0
     private var minimumScrollDistance: CGFloat = 0
     var isResizing: Bool { (startFrame != nil && moved) || settleTimer != nil }
@@ -1316,18 +1338,26 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         state.switchBlur = 18
     }
 
-    func finishSwitch() {
-        guard state.switchBlur > 0 else { return }
+    func finishSwitch(onComplete: (() -> Void)? = nil) {
+        guard state.switchBlur > 0 else {
+            if parent?.isVisible == true { onComplete?() }
+            return
+        }
         motion.setPaused(false)
-        withAnimation(.easeInOut(duration: 0.25)) { state.switchBlur = 0 }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            state.switchBlur = 0
+        } completion: { [weak self] in
+            guard let self, self.parent?.isVisible == true, self.state.switchBlur == 0 else { return }
+            onComplete?()
+        }
     }
 
-    func focusAfterSwitch() {
+    func focusAfterSwitch(onComplete: (() -> Void)? = nil) {
         prepareForSwitch()
         focusTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self, self.parent != nil else { return }
-            self.finishSwitch()
+            self.finishSwitch(onComplete: onComplete)
         }
     }
     func restoreFullMenu() { state.menuCompact = false }
@@ -1354,7 +1384,8 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         acceptsMouseMovedEvents = true
-        let host = NSHostingView(rootView: PlayerHandle(state: state, standalone: standalone))
+        let host = PlayerTouchView(rootView: PlayerHandle(state: state, standalone: standalone))
+        if standalone { host.trackTouches(for: self) }
         host.sizingOptions = []
         contentView = host
         host.addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
@@ -1423,7 +1454,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
     }
 
     private func showHandleMenu(_ parent: NSWindow) {
-        let size = NSSize(width: 122, height: 92)
+        let size = StatusHandleMenu.size(standalone: standalone)
         let visible = parent.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? parent.frame
         let x = min(max(visible.minX, parent.frame.midX - size.width / 2), visible.maxX - size.width)
         let below = parent.frame.minY - 16 - size.height
@@ -1575,6 +1606,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
             motion.setPaused(false, immediate: true)
         }
         startFrame = nil
+        trackpadContact = false
         state.pressed = false
         state.hovered = false
         parent?.removeChildWindow(self)
@@ -1601,7 +1633,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
             let progress = max(0, height - limit) / LyricsPanelSizing.detachTravel
             if state.detachProgress != progress { state.detachProgress = progress }
         }
-        state.menuHeight = height
+        if state.menuHeight != height { state.menuHeight = height }
         StatusBarController.shared.resizeMenu(to: height, animated: false)
     }
 
@@ -1658,6 +1690,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         settleTimer?.invalidate()
         settleTimer = nil
         startFrame = player.frame
+        switchThresholdActive = false
         state.resizing = true
         stopListeningForCancel()
         cancelMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -1694,22 +1727,33 @@ private struct StatusHandleMenuStyle: ButtonStyle {
                    max(sizing.playerChromeHeight + sizing.minimumLyricsHeight, top - bottom))
     }
 
+    private var collapseResistance: CGFloat {
+        let sizing = LyricsPanelSizing.self
+        let expandedMin = sizing.playerChromeHeight + sizing.minimumLyricsHeight
+        return (expandedMin - sizing.compactLyricsHeight) / (sizing.playerChromeHeight * 1.35)
+    }
+
+    private func standaloneCompactDelta(from height: CGFloat) -> CGFloat {
+        let sizing = LyricsPanelSizing.self
+        let expandedMin = sizing.playerChromeHeight + sizing.minimumLyricsHeight
+        let base = min(expandedMin, max(sizing.compactLyricsHeight, height))
+        return base - height + (sizing.compactLyricsHeight - base) / collapseResistance
+    }
+
     private func resizeHeight(_ player: NSWindow, from initial: NSRect, delta: CGFloat) -> CGFloat {
         let sizing = LyricsPanelSizing.self
         let expandedMin = sizing.playerChromeHeight + sizing.minimumLyricsHeight
         let compactMin = standalone ? sizing.compactLyricsHeight : sizing.songOnlyHeight
         let maximum = maximumHeight(player, top: initial.maxY)
-        if standalone && startCollapse == 1 && initial.height <= compactMin && delta < 0 {
-            // A separate gesture beyond lyrics-only mode compresses the panel with increasing resistance.
-            let travel = sizing.returnTravel
-            let compression = travel * (1 - exp(delta / 65))
-            return compactMin - compression
-        }
-        var height = initial.height + delta
+        let height = initial.height + delta
         if standalone && delta < 0 && height < expandedMin {
-            let resistance = (expandedMin - compactMin) / (sizing.playerChromeHeight * 1.35)
-            let base = min(initial.height, expandedMin)
-            height = base + (height - base) * resistance
+            // Continue the same pull past lyrics-only mode into the return gesture.
+            let compactDelta = standaloneCompactDelta(from: initial.height)
+            if delta < compactDelta {
+                let compression = sizing.returnTravel * (1 - exp((delta - compactDelta) / 65))
+                return compactMin - compression
+            }
+            return compactMin + (delta - compactDelta) * collapseResistance
         }
         // Apply resistance while the pointer is moving, then settle back to the limit.
         let elastic: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 12
@@ -1735,11 +1779,21 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         } else {
             updateMenu(height: height)
         }
+        // Feedback follows live input only; settling and momentum remain silent.
+        guard state.pressed || (phasedScroll && preciseScroll && !scrollEnded) else { return }
+        var active = reachedSwitchThreshold(player, height: player.frame.height)
+        if active, !state.pressed, let initial = startFrame {
+            let requested = resizeHeight(player, from: initial, delta: scrollDistance)
+            active = reachedSwitchThreshold(player, height: requested)
+        }
+        guard active != switchThresholdActive else { return }
+        switchThresholdActive = active
+        HapticFeedback.perform()
     }
 
     private func reachedSwitchThreshold(_ player: NSWindow, height: CGFloat) -> Bool {
         if standalone {
-            return startCollapse == 1 && height <= LyricsPanelSizing.compactLyricsHeight - LyricsPanelSizing.returnThreshold
+            return height <= LyricsPanelSizing.compactLyricsHeight - LyricsPanelSizing.returnThreshold
         }
         return height >= maximumHeight(player, top: player.frame.maxY) + LyricsPanelSizing.detachThreshold
     }
@@ -1749,7 +1803,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
             if standalone {
                 FloatingLyricsWindowController.shared.returnPlayerToStatusBar()
             } else {
-                StatusBarController.shared.openIndependentWindow()
+                StatusBarController.shared.openIndependentWindow(onComplete: nil)
             }
             return
         }
@@ -1764,8 +1818,15 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         stopListeningForCancel()
         scrollLink.invalidate()
         self.scrollLink = nil
+        if let parent {
+            if !preciseScroll, let initial = startFrame {
+                let limit = maximumHeight(parent, top: initial.maxY) - initial.height
+                wheelArmed = standalone ? scrollDistance < minimumScrollDistance : scrollDistance > limit
+                switchConfirmedAtRelease = wheelCanSwitch && wheelArmed
+            }
+            finishResize(parent, allowSwitch: switchConfirmedAtRelease)
+        }
         startFrame = nil
-        if let parent { finishResize(parent, allowSwitch: switchConfirmedAtRelease) }
     }
 
     @objc private func advanceScroll(_ link: CADisplayLink) {
@@ -1780,7 +1841,10 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         let current = player.frame.height
         let target = resizeHeight(player, from: initial, delta: scrollDistance).rounded()
         let remaining = target - current
-        let finished = scrollEnded || (!phasedScroll && now - lastScrollTime > 0.14)
+        let waitingForRelease = standalone && switchConfirmedAtRelease &&
+            (trackpadContact || now - returnReleasedAt < 0.12)
+        let finished = !waitingForRelease && (!momentumActive || now - lastScrollTime > 0.2) &&
+            (scrollEnded ? now - lastScrollTime > 0.08 : !phasedScroll && now - lastScrollTime > 0.14)
         // AppKit can quantize a panel frame to whole points even on Retina.
         let close = abs(remaining) < 1
         if finished && close {
@@ -1801,26 +1865,41 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         if finished && height == target { endScroll() }
     }
 
+    func trackpadContactChanged(_ touching: Bool, cancelled: Bool = false) {
+        trackpadContact = touching
+        guard scrollLink != nil else { return }
+        if cancelled {
+            cancelResize()
+        } else if touching {
+            scrollEnded = false
+            switchConfirmedAtRelease = false
+        } else {
+            returnReleasedAt = CACurrentMediaTime()
+        }
+    }
+
     func scroll(_ event: NSEvent) {
-        guard let player = parent, !state.pressed, event.momentumPhase.isEmpty else { return }
-        if event.phase.contains(.cancelled) {
+        guard let player = parent, !state.pressed else { return }
+        let momentum = !event.momentumPhase.isEmpty
+        if momentum {
+            guard scrollLink != nil, scrollEnded, !switchConfirmedAtRelease else { return }
+            momentumActive = !event.momentumPhase.contains(.ended) && !event.momentumPhase.contains(.cancelled)
+            lastScrollTime = CACurrentMediaTime()
+            guard momentumActive else { return }
+        }
+        if !momentum && event.phase.contains(.cancelled) {
             cancelResize()
             return
         }
-        if event.phase.contains(.ended) {
+        if !momentum && event.phase.contains(.ended) {
             guard !scrollEnded, let initial = startFrame else { return }
             // Only deliberate travel before release can authorize a window switch.
             let requested = resizeHeight(player, from: initial, delta: scrollDistance)
-            switchConfirmedAtRelease = reachedSwitchThreshold(player, height: player.frame.height)
-                && reachedSwitchThreshold(player, height: requested)
-            if !switchConfirmedAtRelease, CACurrentMediaTime() - lastScrollTime < 0.06 {
-                // Let the last gesture coast briefly, without applying system momentum twice.
-                let coast = max(-48, min(48, scrollVelocity * 0.032))
-                let upper = maximumHeight(player, top: initial.maxY) - initial.height
-                let limit = max(upper, scrollDistance)
-                let lower = min(standalone && startCollapse == 1 ? 0 : minimumScrollDistance, scrollDistance)
-                scrollDistance = min(limit, max(lower, scrollDistance + coast))
-            }
+            // The display link may still be catching up to the last finger movement.
+            switchConfirmedAtRelease = preciseScroll && reachedSwitchThreshold(player, height: requested)
+            returnReleasedAt = CACurrentMediaTime()
+            lastScrollTime = returnReleasedAt
+            momentumActive = false
             scrollEnded = true
             return
         }
@@ -1828,23 +1907,23 @@ private struct StatusHandleMenuStyle: ButtonStyle {
               scrollLink != nil || event.window !== self || hitsHandle(event.locationInWindow) else { return }
         let now = CACurrentMediaTime()
         let direction: CGFloat = event.isDirectionInvertedFromDevice ? -1 : 1
+        if !momentum && scrollEnded && scrollLink != nil {
+            scrollLink?.invalidate()
+            scrollLink = nil
+        }
         if scrollLink == nil {
             phasedScroll = !event.phase.isEmpty
+            let settled = settleTimer == nil && !state.resizing
             beginResize(player)
             scrollDistance = 0
-            scrollVelocity = 0
+            momentumActive = false
+            wheelCanSwitch = wheelArmed && !event.hasPreciseScrollingDeltas && settled
+            wheelArmed = false
             lastScrollTime = now
             let sizing = LyricsPanelSizing.self
-            let expandedMin = sizing.playerChromeHeight + sizing.minimumLyricsHeight
-            let distanceToMinimum = max(0, player.frame.height - expandedMin)
-            let resistance = (expandedMin - sizing.compactLyricsHeight) / (sizing.playerChromeHeight * 1.35)
-            if standalone && startCollapse == 1 && player.frame.height <= sizing.compactLyricsHeight {
-                minimumScrollDistance = -240
-            } else {
-                minimumScrollDistance = standalone
-                    ? -distanceToMinimum + (sizing.compactLyricsHeight - min(expandedMin, player.frame.height)) / resistance
-                    : sizing.songOnlyHeight - player.frame.height
-            }
+            minimumScrollDistance = standalone
+                ? standaloneCompactDelta(from: player.frame.height)
+                : sizing.songOnlyHeight - player.frame.height
             moved = true
             lastScrollFrame = now
             let link = player.displayLink(target: self, selector: #selector(advanceScroll(_:)))
@@ -1852,24 +1931,34 @@ private struct StatusHandleMenuStyle: ButtonStyle {
             link.add(to: .main, forMode: .common)
         }
         guard let initial = startFrame else { return }
-        phasedScroll = phasedScroll || !event.phase.isEmpty
-        preciseScroll = event.hasPreciseScrollingDeltas
-        scrollEnded = false
-        switchConfirmedAtRelease = false
-        let interval = now - lastScrollTime
+        if !momentum {
+            phasedScroll = phasedScroll || !event.phase.isEmpty
+            preciseScroll = event.hasPreciseScrollingDeltas
+            scrollEnded = false
+            momentumActive = false
+            switchConfirmedAtRelease = false
+        }
         lastScrollTime = now
         let step: CGFloat = preciseScroll ? 1 : 12
         let movement = event.scrollingDeltaY * direction * step
-        if interval > 0 && interval < 0.06 {
-            let speed = movement / CGFloat(max(interval, 0.008))
-            scrollVelocity = 0.5 * scrollVelocity + 0.5 * speed
-        } else {
-            scrollVelocity = 0
-        }
         let delta = scrollDistance + movement
         let upper = maximumHeight(player, top: initial.maxY) - initial.height
-        let lower = standalone && startCollapse == 1 ? minimumScrollDistance : minimumScrollDistance - 54
-        scrollDistance = min(upper + (standalone ? 54 : 240), max(lower, delta))
+        let lower = minimumScrollDistance - (standalone ? 240 : 54)
+        if momentum {
+            let lowerLimit = min(minimumScrollDistance, scrollDistance)
+            let upperLimit = max(upper, scrollDistance)
+            scrollDistance = min(upperLimit, max(lowerLimit, delta))
+        } else if !preciseScroll && wheelCanSwitch {
+            let outward = standalone ? movement < 0 : movement > 0
+            if outward {
+                scrollDistance = standalone ? lower : upper + 240
+            } else {
+                wheelCanSwitch = false
+                scrollDistance = delta
+            }
+        } else {
+            scrollDistance = min(upper + (standalone ? 54 : 240), max(lower, delta))
+        }
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -1880,6 +1969,7 @@ private struct StatusHandleMenuStyle: ButtonStyle {
         case .leftMouseDown:
             guard hitsHandle(event.locationInWindow) else { return }
             if scrollLink != nil { cancelResize() }
+            wheelArmed = false
             beginResize(player)
             startY = event.cgEvent?.location.y ?? -convertPoint(toScreen: event.locationInWindow).y
             moved = false
@@ -1938,14 +2028,15 @@ private struct PlayerHandle: View {
             let progress = min(1, state.detachProgress)
             let morph = min(1, progress * 1.7)
             RoundedRectangle(cornerRadius: 3 + 4 * morph, style: .continuous)
-                .fill(morph > 0 ? PlayerSurface.background(dark: colorScheme == .dark) : state.tint.opacity(0.85))
+                .fill(state.tint)
                 .overlay {
                     RoundedRectangle(cornerRadius: 3 + 4 * morph, style: .continuous)
+                        .fill(PlayerSurface.background(dark: colorScheme == .dark).opacity(Double(morph)))
                         .strokeBorder(state.tint, lineWidth: 1.5 * morph)
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.5), value: state.tint)
                 .frame(width: ((state.hovered ? 86 : 74) - 54 * state.returnProgress) * (1 - morph) + 52 * morph,
-                       height: (state.hovered ? 5 : 4) * (1 - morph) + 30 * morph)
+                       height: (state.hovered ? 6 : 5) * (1 - morph) + 30 * morph)
                 .shadow(color: .black.opacity(0.32), radius: 2, y: 1)
                 .scaleEffect(state.pressed && state.detachProgress == 0 ? 0.85 : 1)
                 .frame(height: 16 + 16 * morph)
@@ -2029,8 +2120,6 @@ struct TrayMenu: View {
     weak var handle: PlayerHandlePanel? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("floatingLyrics.fixedPosition") private var fixedPosition = false
-    @AppStorage("floatingLyrics.hoverControls") private var hoverControls = true
     @AppStorage("floatingLyrics.artworkColorEnabled") private var artworkColorEnabled = true
     @AppStorage("floatingLyrics.customColorEnabled") private var customColorEnabled = false
     @AppStorage("floatingLyrics.colorRed") private var colorRed = 1.0
@@ -2041,7 +2130,7 @@ struct TrayMenu: View {
     @State private var artworkRevision: UUID?
     @State private var artworkHover: CGPoint?
     @AppStorage("menu.lyricsHeight") private var savedHeight = 145.0
-    @AppStorage("player.lyricsHeight") private var detachedHeight = 145.0
+    @AppStorage("player.lyricsHeight") private var detachedHeight = Double(LyricsPanelSizing.minimumLyricsHeight)
     private var maximumHeight: CGFloat {
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         let available = (screen?.visibleFrame.height ?? 900) - LyricsPanelSizing.playerChromeHeight - LyricsPanelSizing.handleSpace - 12
@@ -2083,8 +2172,10 @@ struct TrayMenu: View {
         guard !reduceMotion else { return 0 }
         let switchBlur = handle?.switchBlur ?? 0
         if standalone {
-            let approach = handle?.resizing == true ? max(0, (collapse - 0.72) / 0.28) : 0
-            return max(switchBlur, max(approach, handle?.returnProgress ?? 0) * 18)
+            let compression = (handle?.returnProgress ?? 0) * LyricsPanelSizing.returnTravel
+            let onset = LyricsPanelSizing.returnThreshold / 2
+            let progress = max(0, compression - onset) / (LyricsPanelSizing.returnTravel - onset)
+            return max(switchBlur, progress * 18)
         }
         return max(switchBlur, (handle?.detachProgress ?? 0) * 9)
     }
@@ -2128,7 +2219,7 @@ struct TrayMenu: View {
         .frame(maxHeight: standalone ? .infinity : nil, alignment: .top)
         .focusEffectDisabled()
         .overlay(alignment: .bottom) {
-            if !model.resourceSaving && !headerOnly && model.playerVisible {
+            if model.showsSpectrum && !headerOnly {
                 BottomSpectrum(playing: model.playbackControlIsPlaying)
                     .frame(height: 180)
                     .opacity(spectrumVisibility)
@@ -2202,9 +2293,10 @@ struct TrayMenu: View {
                         artworkData = data
                         artworkRevision = UUID()
                     }
-                    if artworkColorEnabled, let rgb = await ArtworkLyricColor.load(for: song),
+                    if artworkColorEnabled, let rgb = await ArtworkLyricColor.color(for: data),
                        !Task.isCancelled, model.player.currentSong?.id == song.id {
-                        model.artworkColor = Color(red: rgb.0, green: rgb.1, blue: rgb.2)
+                        let color = Color(red: rgb.0, green: rgb.1, blue: rgb.2)
+                        if model.artworkColor != color { model.artworkColor = color }
                     }
                     return
                 }
@@ -2369,7 +2461,222 @@ struct TrayMenu: View {
     }
 }
 
+private enum HapticFeedback {
+    static var enabled: Bool {
+        let defaults = UserDefaults.standard
+        if let value = defaults.object(forKey: "interaction.hapticsEnabled") as? Bool { return value }
+        return defaults.string(forKey: "interaction.hapticStrength") != "off"
+    }
+    static func perform() {
+        guard enabled else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+private enum PreferencesCategory: String, CaseIterable, Identifiable {
+    case lyrics = "歌词", window = "窗口与界面", spectrum = "频谱", performance = "性能", about = "关于"
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .lyrics: return "text.quote"
+        case .window: return "macwindow"
+        case .spectrum: return "waveform"
+        case .performance: return "speedometer"
+        case .about: return "info.circle"
+        }
+    }
+}
+
+private struct PreferencesOffsets: PreferenceKey {
+    struct Value: Equatable {
+        var headings: [PreferencesCategory: CGFloat] = [:]
+        var bottom: CGFloat = .infinity
+    }
+
+    static var defaultValue: Value { Value() }
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.headings.merge(next.headings, uniquingKeysWith: { _, new in new })
+        value.bottom = min(value.bottom, next.bottom)
+    }
+}
+
+private struct SettingsGroup<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            VStack(alignment: .leading, spacing: 12) { content }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 14)
+                .background {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .padding(.horizontal, -10)
+                }
+        }
+    }
+}
+
+private struct SettingsRow<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title)
+                .frame(width: 98, alignment: .leading)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var settingsAccent: Color = .accentColor
+}
+
+private struct SettingsActionStyle: ButtonStyle {
+    @Environment(\.settingsAccent) private var accent
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(accent)
+            .padding(.vertical, 4)
+            .padding(.trailing, 10)
+            .background {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(accent.opacity(configuration.isPressed ? 0.2 : 0.07))
+                    .padding(.leading, -10)
+            }
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct SettingsToggle: View {
+    let title: String
+    @Binding var isOn: Bool
+    @Environment(\.settingsAccent) private var accent
+    init(_ title: String, isOn: Binding<Bool>) {
+        self.title = title
+        self._isOn = isOn
+    }
+    var body: some View {
+        Toggle(title, isOn: $isOn)
+            .toggleStyle(ColoredCheckbox(accent: accent))
+    }
+}
+
+private struct ColoredCheckbox: ToggleStyle {
+    let accent: Color
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 6) {
+                configuration.label
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(configuration.isOn ? accent : Color.primary.opacity(0.1))
+                    .frame(width: 16, height: 16)
+                    .overlay {
+                        if configuration.isOn {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(accent.contrastingForeground)
+                        }
+                    }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(configuration.isOn ? "已勾选" : "未勾选")
+    }
+}
+
+private struct ProjectLink: View {
+    let accent: Color
+    @State private var proximity: CGFloat = 0
+    private var hovered: Bool { proximity == 1 }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Link(destination: URL(string: "https://github.com/wi111im/Flowflow")!) {
+            ZStack(alignment: .leading) {
+                Text("Flowflow by wi111im")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .overlay {
+                        Text("Flowflow by wi111im")
+                            .font(.caption)
+                            .foregroundStyle(accent)
+                            .opacity(proximity)
+                    }
+                    .opacity(hovered ? 0 : 1)
+                Text("在Github上访问")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(accent)
+                    .scaleEffect(hovered || reduceMotion ? 1 : 0.8, anchor: .leading)
+                    .opacity(hovered ? 1 : 0)
+            }
+            // Reserve the full size of both labels throughout the transition.
+            .fixedSize()
+            .padding(.trailing, 4)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(PointerDistance(proximity: $proximity))
+            .animation(.easeInOut(duration: 0.24), value: hovered)
+        }
+        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .accessibilityLabel("在Github上访问")
+    }
+}
+
+private struct PointerDistance: NSViewRepresentable {
+    @Binding var proximity: CGFloat
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.view = view
+        context.coordinator.update = { proximity = $0 }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    @MainActor final class Coordinator: NSObject {
+        weak var view: NSView?
+        var update: ((CGFloat) -> Void)?
+        private var timer: Timer?
+        private var last: CGFloat = 0
+        override init() {
+            super.init()
+            let timer = Timer(timeInterval: 1 / 60, target: self, selector: #selector(sample), userInfo: nil, repeats: true)
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        @objc private func sample() {
+            guard let view, let window = view.window, window.isVisible else { return }
+            let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let dx = max(0, abs(point.x - view.bounds.midX) - view.bounds.width / 2)
+            let dy = max(0, abs(point.y - view.bounds.midY) - view.bounds.height / 2)
+            let value = max(0, 1 - hypot(dx, dy) / 100)
+            if value != last { last = value; update?(value) }
+        }
+        func stop() { timer?.invalidate() }
+    }
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) { coordinator.stop() }
+}
+
 private struct PreferencesView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var category: PreferencesCategory = .lyrics
+    @State private var navigatingFromSidebar = false
+    @Namespace private var sidebarSelection
+    @AppStorage("interaction.hapticsEnabled") private var hapticsEnabled = true
     @AppStorage("interface.appearance") private var interfaceAppearance = InterfaceAppearance.system
     @AppStorage("spectrum.style") private var spectrumStyle = SpectrumStyle.aurora
     @AppStorage("spectrum.sharpness") private var spectrumSharpness = 0.7
@@ -2398,17 +2705,128 @@ private struct PreferencesView: View {
     @AppStorage("floatingLyrics.fixedPosition") private var fixedPosition = false
     var body: some View {
         @Bindable var prefs = model.settings.floatingLyrics
-        let settingsTint = model.lyricColor(artworkEnabled: artworkColorEnabled, customEnabled: customColorEnabled,
-                                            customColor: Color(red: colorRed, green: colorGreen, blue: colorBlue))
-        Form {
-            Section("界面") {
-                Picker("界面色彩", selection: $interfaceAppearance) {
-                    ForEach(InterfaceAppearance.allCases) { Text($0.title).tag($0) }
+        let songColor = model.lyricColor(artworkEnabled: artworkColorEnabled, customEnabled: customColorEnabled,
+                                         customColor: Color(red: colorRed, green: colorGreen, blue: colorBlue))
+        let rgb = ArtworkLyricColor.adaptiveRGB(songColor, dark: colorScheme == .dark)
+        let settingsTint: Color = rgb == (0, 0, 0) ? .black : Color(red: rgb.0, green: rgb.1, blue: rgb.2)
+        let selectionColor = settingsTint.opacity(colorScheme == .dark ? 0.85 : 0.9)
+        ScrollViewReader { proxy in
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(PreferencesCategory.allCases) { item in
+                    Button {
+                        category = item
+                        navigatingFromSidebar = true
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(item, anchor: .top)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.symbol).frame(width: 20)
+                            Text(item.rawValue)
+                        }
+                            .foregroundStyle(category == item ? settingsTint.contrastingForeground : Color.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background {
+                                if category == item {
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .fill(selectionColor)
+                                        .matchedGeometryEffect(id: "selection", in: sidebarSelection)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
                 }
-                .pickerStyle(.segmented)
+                Spacer()
             }
-            Section("歌词位置") {
-                LabeledContent("预设位置") {
+            .padding(10)
+            .animation(.timingCurve(0.16, 1, 0.30, 1, duration: 0.28), value: category)
+            .frame(width: 150)
+            .background(.regularMaterial)
+            Divider()
+                GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        marker(.lyrics)
+            SettingsGroup("歌词内容") {
+                Button("搜索歌词") { StatusBarController.shared.showSearch() }
+                    .buttonStyle(SettingsActionStyle())
+                    .disabled(model.player.currentSong == nil)
+                SettingsToggle("显示翻译", isOn: $prefs.showsTranslation)
+                SettingsToggle("显示后续歌词", isOn: $prefs.showsNextLine)
+                    .help("桌面悬浮歌词显示下一句，播放器按歌词区高度显示后续多句。")
+                SettingsToggle("为没有逐词歌词的歌曲估算逐词高亮", isOn: $prefs.estimateWordTiming)
+                    .help("缺少逐词或逐字时间时，按词或字平均分配该句的播放时间。已有时间标记的歌词沿用原标记。")
+            }
+            SettingsGroup("歌词文字") {
+                SettingsRow("字体") {
+                    LyricsFontPicker(selection: $prefs.fontFamily, families: installedFonts)
+                        .frame(width: 240, height: 24)
+                }
+                SettingsRow("字号") {
+                    NumericSlider(value: $prefs.fontScale, range: FloatingLyricsPreferences.fontScaleRange, scale: 100, suffix: "%", label: "字号", aligned: true)
+                }
+                SettingsRow("字重") {
+                    Picker("字重", selection: $prefs.fontWeight) {
+                    ForEach(LyricsFontWeight.allCases) { Text($0.title).tag($0) }
+                }
+                    .labelsHidden()
+                }
+                SettingsRow("对齐") {
+                    Picker("对齐", selection: Binding(get: { prefs.textAlignment }, set: { FloatingLyricsWindowController.shared.applyTextAlignment($0) })) {
+                        ForEach(FloatingLyricsTextAlignment.allCases) { Text($0.title).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                SettingsRow("文字效果") {
+                    Picker("文字效果", selection: $prefs.textEffect) {
+                    ForEach(FloatingLyricsTextEffect.allCases) { Text($0.title).tag($0) }
+                }
+                    .labelsHidden()
+                }
+                if prefs.textEffect == .glow {
+                    SettingsRow("发光强度") { NumericSlider(value: $prefs.glowIntensity, range: FloatingLyricsPreferences.glowIntensityRange, label: "发光强度", aligned: true) }
+                    SettingsRow("发光范围") { NumericSlider(value: $prefs.glowRadius, range: 2...30, label: "发光范围", aligned: true) }
+                }
+                SettingsRow("文字不透明度") { NumericSlider(value: $prefs.textOpacity, range: FloatingLyricsPreferences.textOpacityRange, scale: 100, suffix: "%", label: "文字不透明度", aligned: true) }
+                SettingsRow("行间距") { NumericSlider(value: $prefs.lineSpacing, range: FloatingLyricsPreferences.lineSpacingRange, label: "行间距", aligned: true) }
+            }
+            SettingsGroup("歌词颜色与清晰度") {
+                SettingsToggle("跟随歌曲封面颜色", isOn: artworkColorBinding)
+                SettingsToggle("自定义歌词颜色", isOn: customColorBinding)
+                if customColorEnabled && !artworkColorEnabled {
+                    ColorPicker("歌词颜色", selection: lyricColor, supportsOpacity: false)
+                }
+                SettingsToggle("文字细黑边", isOn: $blackOutline)
+                SettingsRow("易读性强度") {
+                    NumericSlider(value: $readabilityStrength, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "易读性强度", aligned: true)
+                }
+                .help("调节歌词附近的调暗和柔和阴影；开启细黑边时也会适度增强黑边。")
+                SettingsRow("歌词投影") {
+                    NumericSlider(value: $projectionStrength, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "歌词投影", aligned: true)
+                }.help("调整桌面悬浮歌词下方深色投影的强度。")
+            }
+            SettingsGroup("歌词动态效果") {
+                SettingsToggle("唱过的歌词逐渐淡出", isOn: $prefs.dimCompletedLyrics)
+                    .help("关闭后，唱过的文字和辉光保持原有透明度。")
+                SettingsToggle("逐字轻微漂浮", isOn: $characterFloat)
+                SettingsRow("漂浮幅度") {
+                    NumericSlider(value: $floatAmplitude, range: 0...6, step: 0.1, label: "漂浮幅度", aligned: true)
+                }
+                .disabled(!characterFloat)
+                SettingsToggle("歌词随鼓点闪动", isOn: $beatFlash)
+                    .help("开启后需要系统音频权限。仅在本机检测鼓点。")
+                if beatFlash {
+                    SettingsRow("闪动亮度") {
+                        NumericSlider(value: $beatBrightness, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "闪动亮度", aligned: true)
+                    }
+                }
+            }
+                        marker(.window)
+            SettingsGroup("歌词位置") {
+                SettingsRow("预设位置") {
                     Grid(horizontalSpacing: 4, verticalSpacing: 4) {
                         ForEach(0..<3) { y in
                             GridRow {
@@ -2431,7 +2849,7 @@ private struct PreferencesView: View {
                     .padding(5)
                     .background { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.45), lineWidth: 1) }
                 }
-                LabeledContent("位置微调") {
+                SettingsRow("位置微调") {
                     HStack(spacing: 6) {
                         positionNudge("arrow.left", label: "向左移动", dx: -1, dy: 0)
                         positionNudge("arrow.up", label: "向上移动", dx: 0, dy: 1)
@@ -2440,124 +2858,147 @@ private struct PreferencesView: View {
                     }
                 }.help("点按移动 1 点。按住 0.4 秒后开始连续移动，逐渐加速，5 秒后保持每秒 150 点。松开即停。预设位置下的微调会随歌词变化保留。")
             }
-            Section("歌词同步") {
-                Toggle("对于没有逐词/字歌词平均歌词时间显示逐词/字高亮", isOn: $prefs.estimateWordTiming)
-                    .help("找不到逐词或逐字时间时，将每句的时间平均分配；已有逐词或逐字时间时优先使用原时间。")
+            SettingsGroup("悬浮窗口") {
+                SettingsToggle("悬停控制", isOn: $hoverControls)
+                    .help("将指针移到桌面悬浮歌词上时显示播放控制。")
+                SettingsToggle("固定位置", isOn: $fixedPosition)
             }
-            Section("歌词外观") {
-                Toggle("跟随歌曲封面颜色", isOn: artworkColorBinding)
-                Toggle("自定义歌词颜色", isOn: customColorBinding)
-                if customColorEnabled && !artworkColorEnabled {
-                    ColorPicker("歌词颜色", selection: lyricColor, supportsOpacity: false)
+            SettingsGroup("界面与触觉") {
+                SettingsRow("界面色彩") {
+                    Picker("界面色彩", selection: $interfaceAppearance) {
+                    ForEach(InterfaceAppearance.allCases) { Text($0.title).tag($0) }
                 }
-                Toggle("歌词随鼓点闪动", isOn: $beatFlash)
-                    .help("开启后需要系统音频权限。仅在本机检测鼓点。")
-                if beatFlash {
-                    LabeledContent("闪动亮度") {
-                        NumericSlider(value: $beatBrightness, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "闪动亮度")
-                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
                 }
-                Toggle("文字细黑边", isOn: $blackOutline)
-                LabeledContent("易读性强度") {
-                    NumericSlider(value: $readabilityStrength, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "易读性强度")
-                }
-                .help("调节歌词附近的调暗和柔和阴影；开启细黑边时也会适度增强黑边。")
-                LabeledContent("歌词投影") {
-                    NumericSlider(value: $projectionStrength, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "歌词投影")
-                }.help("调整歌词下方同色系深色投影的强度。")
-                Toggle("逐字轻微漂浮", isOn: $characterFloat)
-                LabeledContent("漂浮幅度") {
-                    NumericSlider(value: $floatAmplitude, range: 0...6, step: 0.1, label: "漂浮幅度")
-                }
-                .disabled(!characterFloat)
-                LabeledContent("字体") {
-                    LyricsFontPicker(selection: $prefs.fontFamily, families: installedFonts)
-                        .frame(width: 240, height: 24)
-                }
-                LabeledContent("字号") {
-                    NumericSlider(value: $prefs.fontScale, range: FloatingLyricsPreferences.fontScaleRange, scale: 100, suffix: "%", label: "字号")
-                }
-                Picker("字重", selection: $prefs.fontWeight) {
-                    ForEach(LyricsFontWeight.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("对齐", selection: Binding(get: { prefs.textAlignment }, set: { FloatingLyricsWindowController.shared.applyTextAlignment($0) })) {
-                    ForEach(FloatingLyricsTextAlignment.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("文字效果", selection: $prefs.textEffect) {
-                    ForEach(FloatingLyricsTextEffect.allCases) { Text($0.title).tag($0) }
-                }
-                Toggle("唱过的歌词逐渐淡出", isOn: $prefs.dimCompletedLyrics)
-                    .help("关闭后，唱过的文字和辉光保持原有透明度。")
-                if prefs.textEffect == .glow {
-                    LabeledContent("发光强度") { NumericSlider(value: $prefs.glowIntensity, range: FloatingLyricsPreferences.glowIntensityRange, label: "发光强度") }
-                    LabeledContent("发光范围") { NumericSlider(value: $prefs.glowRadius, range: 2...30, label: "发光范围") }
-                }
-                LabeledContent("文字不透明度") { NumericSlider(value: $prefs.textOpacity, range: FloatingLyricsPreferences.textOpacityRange, scale: 100, suffix: "%", label: "文字不透明度") }
-                LabeledContent("行间距") { NumericSlider(value: $prefs.lineSpacing, range: FloatingLyricsPreferences.lineSpacingRange, label: "行间距") }
+                SettingsToggle("窗口切换震动反馈", isOn: $hapticsEnabled)
+                .help("控制窗口切换时进入和退出触发区域的触觉反馈。")
             }
-            Section("底部频谱") {
-                Picker("频谱样式", selection: $spectrumStyle) {
-                    ForEach(SpectrumStyle.allCases) { style in
-                        Text(style.title).tag(style)
-                    }
-                }
-                LabeledContent("频谱高度") {
-                    NumericSlider(value: $spectrumHeight, range: SpectrumHeight.range, step: 0.01, scale: 100, suffix: "%", label: "频谱高度")
-                }
-                LabeledContent("波峰尖锐度") {
-                    NumericSlider(value: $spectrumSharpness, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "波峰尖锐度")
-                }
-                LabeledContent("辉光模糊度") {
-                    NumericSlider(value: $spectrumBlur, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "辉光模糊度")
-                }
-            }
-            Section("功能") {
-                Toggle("显示翻译", isOn: $prefs.showsTranslation)
-                Toggle("显示下一句", isOn: $prefs.showsNextLine)
-                Toggle("悬停控制", isOn: $hoverControls)
-                Toggle("固定位置", isOn: $fixedPosition)
-                Button("搜索歌词") { StatusBarController.shared.showSearch() }
-                    .disabled(model.player.currentSong == nil)
-                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—")
-            }
-            Section("性能") {
-                Toggle("省资源模式", isOn: $model.resourceSaving)
-                if model.resourceSaving {
-                    Text("歌词动画最高 15 帧/秒，直接换行，暂停文字浮动、鼓点闪动、辉光、投影和频谱。长歌名静态显示。")
+                        marker(.spectrum)
+            SettingsGroup("底部频谱") {
+                SettingsToggle("显示频谱", isOn: $model.spectrumEnabled)
+                    .help("控制状态栏和独立播放器底部的频谱。关闭后仍可使用歌词随鼓点闪动。")
+                if model.resourceSaving && model.spectrumEnabled {
+                    Text("省资源模式已暂停频谱。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                LabeledContent("目标帧率") {
-                    NumericSlider(value: $targetFPS, range: AnimationFrameRate.range, step: 5, suffix: "帧/秒", label: "目标帧率")
+                Group {
+                    SettingsRow("频谱样式") {
+                    Picker("频谱样式", selection: $spectrumStyle) {
+                        ForEach(SpectrumStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                    SettingsRow("频谱高度") {
+                        NumericSlider(value: $spectrumHeight, range: SpectrumHeight.range, step: 0.01, scale: 100, suffix: "%", label: "频谱高度", aligned: true)
+                    }
+                    SettingsRow("波峰尖锐度") {
+                        NumericSlider(value: $spectrumSharpness, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "波峰尖锐度", aligned: true)
+                    }
+                    SettingsRow("辉光模糊度") {
+                        NumericSlider(value: $spectrumBlur, range: 0...1, step: 0.01, scale: 100, suffix: "%", label: "辉光模糊度", aligned: true)
+                    }
+                }
+                .disabled(!model.spectrumEnabled)
+            }
+                        marker(.performance)
+            SettingsGroup("性能") {
+                SettingsToggle("省资源模式", isOn: $model.resourceSaving)
+                if model.resourceSaving {
+                    Text("歌词动画最高 15 帧/秒，换句时直接切换。暂停文字漂浮、鼓点闪动、歌词辉光、投影和频谱。长歌名静态显示。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                SettingsRow("目标帧率") {
+                    NumericSlider(value: $targetFPS, range: AnimationFrameRate.range, step: 5, suffix: "帧", label: "目标帧率", aligned: true)
                 }
                 .onChange(of: targetFPS, initial: true) { _, rate in BeatFlash.shared.setTargetFPS(rate) }
-                .help("控制歌词、频谱及状态栏持续动画的目标刷新频率。实际帧率受系统和显示器影响。")
+                .help("设置歌词、频谱和播放器持续动画的目标帧率。省资源模式下，歌词最高 15 帧/秒。实际帧率受系统和显示器影响。")
             }
-            Section {
+            SettingsGroup("设置管理") {
                 Button("恢复默认设置") { confirmingReset = true }
+                    .buttonStyle(SettingsActionStyle())
                     .confirmationDialog("恢复默认设置？", isPresented: $confirmingReset, titleVisibility: .visible) {
                         Button("继续") {
                             DispatchQueue.main.async { confirmingResetAgain = true }
                         }
                         Button("取消", role: .cancel) { }
                     } message: {
-                        Text("将恢复歌词外观、固定位置、悬停控制、位置和歌曲延迟默认值。之后调整过的歌曲延迟会被清除。")
+                        Text("将恢复外观、歌词、频谱、性能和窗口设置，并清除已保存的歌曲延迟。")
                     }
             }
+                        marker(.about)
+            SettingsGroup("关于") {
+                SettingsRow("版本号") { Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—") }
+                ProjectLink(accent: settingsTint)
+            }
+
+                    }
+                    .padding(.leading, 20)
+                    .padding(.trailing, 14)
+                    .padding(.vertical, 20)
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: PreferencesOffsets.self,
+                                value: .init(bottom: geometry.frame(in: .named("preferencesScroll")).maxY))
+                        }
+                    }
+                }
+                .coordinateSpace(name: "preferencesScroll")
+                .onPreferenceChange(PreferencesOffsets.self) { offsets in
+                    guard !navigatingFromSidebar else { return }
+                    let height = viewport.size.height
+                    if offsets.bottom <= height + 2 {
+                        // Both final sections fit at the same scroll position.
+                        category = .about
+                    } else if let last = PreferencesCategory.allCases.last(where: { item in
+                        let limit = item == .performance ? height * 0.35 : 32
+                        return (offsets.headings[item] ?? .infinity) <= limit
+                    }) {
+                        category = last
+                    }
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting || phase == .tracking {
+                        navigatingFromSidebar = false
+                    }
+                }
+                }
+            }
+        }
+        .environment(\.settingsAccent, settingsTint)
+        .tint(settingsTint)
+        .focusEffectDisabled()
+        .onAppear {
+            if UserDefaults.standard.object(forKey: "interaction.hapticsEnabled") == nil {
+                hapticsEnabled = HapticFeedback.enabled
+            }
+            refreshFonts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshFonts()
         }
         .alert("确认恢复默认设置？", isPresented: $confirmingResetAgain) {
             Button("取消", role: .cancel) {}
             Button("恢复默认", role: .destructive) { restoreDefaults() }
         } message: {
-            Text("此操作会清除已保存的歌曲延迟和自定义设置。")
+            Text("已保存的歌曲延迟将被清除，歌词手动匹配记录会保留。")
         }
-        .formStyle(.grouped)
-        .tint(settingsTint)
-        .focusEffectDisabled()
-        .onAppear { refreshFonts() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshFonts()
-        }
+
+    }
+
+    private func marker(_ item: PreferencesCategory) -> some View {
+        Color.clear.frame(height: 0)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: PreferencesOffsets.self,
+                        value: .init(headings: [item: geometry.frame(in: .named("preferencesScroll")).minY]))
+                }
+            }
+            .id(item)
     }
 
     private func positionNudge(_ symbol: String, label: String, dx: CGFloat, dy: CGFloat) -> some View {
@@ -2566,8 +3007,10 @@ private struct PreferencesView: View {
 
     private func restoreDefaults() {
         UserDefaults.standard.set(145.0, forKey: "menu.lyricsHeight")
-        UserDefaults.standard.set(145.0, forKey: "player.lyricsHeight")
+        UserDefaults.standard.set(Double(LyricsPanelSizing.minimumLyricsHeight), forKey: "player.lyricsHeight")
         interfaceAppearance = .system
+        hapticsEnabled = true
+        model.spectrumEnabled = true
         spectrumStyle = .aurora
         spectrumHeight = SpectrumHeight.defaultValue
         spectrumSharpness = 0.7
@@ -2585,7 +3028,7 @@ private struct PreferencesView: View {
         artworkColorEnabled = true
         customColorEnabled = false
         colorRed = 1.0; colorGreen = 1.0; colorBlue = 1.0
-        UserDefaults.standard.set(false, forKey: "floatingLyrics.fixedPosition")
+        fixedPosition = false
         hoverControls = true
         model.player.restoreDefaultOffsets()
         UserDefaults.standard.removeObject(forKey: DesktopFloatingLyricsFramePersistence.key)

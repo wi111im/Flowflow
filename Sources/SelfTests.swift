@@ -395,9 +395,13 @@ import AppKit
         precondition(FloatingLyricsTone.completedGlowMultiplier(currentStrength: sustained.glowStrength(at: 6)) == 1)
         precondition(FloatingLyricsTone.completedGlowMultiplier(currentStrength: 0.1) < 0.8)
         precondition(abs(FloatingLyricsTone.completedGlowMultiplier(currentStrength: 1) - 0.3) < 0.0001)
-        precondition(FloatingLyricsTone.completedOpacityMultiplier(currentStrength: 0) == 1)
-        precondition(FloatingLyricsTone.completedOpacityMultiplier(currentStrength: 1) < FloatingLyricsTone.completedOpacityMultiplier(currentStrength: 0.2))
-        precondition(FloatingLyricsTone.completedOpacityMultiplier(currentStrength: 1) > 0)
+        func opacityMultiplier(_ strength: Double) -> Double {
+            let glow = FloatingLyricsTone.completedGlowMultiplier(currentStrength: strength)
+            return FloatingLyricsTone.completedOpacityMultiplier(glowMultiplier: glow)
+        }
+        precondition(opacityMultiplier(0) == 1)
+        precondition(opacityMultiplier(1) < opacityMultiplier(0.2))
+        precondition(opacityMultiplier(1) > 0)
         precondition(sustained.completedDimming(at: 4.9) == 0)
         precondition(sustained.completedDimming(at: 5) == 0)
         precondition(sustained.completedDimming(at: 5.5) == 0)
@@ -408,11 +412,14 @@ import AppKit
         let firstWord = LyricCharacterTiming(start: 0, end: 0.5)
         let followingSustain = LyricCharacterTiming(start: 2, end: 6)
         let phraseTimings = [firstWord, followingSustain]
-        precondition(FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 0.5) == 0)
-        precondition(FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 1.4) > 0)
-        precondition(FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 5) > FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 3))
-        precondition(FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 7) == FloatingLyricsTone.dimmingStrength(for: firstWord, among: phraseTimings, at: 6))
-        precondition(FloatingLyricsTone.dimmingStrength(for: followingSustain, among: phraseTimings, at: 5) == 0)
+        func dimming(_ word: LyricCharacterTiming, at time: TimeInterval) -> Double {
+            FloatingLyricsTone.dimmingStrengths(completed: [word], sustained: phraseTimings, at: time)[word] ?? 0
+        }
+        precondition(dimming(firstWord, at: 0.5) == 0)
+        precondition(dimming(firstWord, at: 1.4) > 0)
+        precondition(dimming(firstWord, at: 5) > dimming(firstWord, at: 3))
+        precondition(dimming(firstWord, at: 7) == dimming(firstWord, at: 6))
+        precondition(dimming(followingSustain, at: 5) == 0)
         precondition(sustained.retainedDimmingStrength(at: 5.7) == sustained.retainedDimmingStrength(at: 5))
         precondition(sustained.retainedDimmingStrength(at: 4.5) > sustained.retainedDimmingStrength(at: 2))
         precondition(LyricCharacterTiming(start: 2, end: 2).retainedDimmingStrength(at: 3) == 0)
@@ -592,11 +599,6 @@ import AppKit
         precondition(panel.constrainFrameRect(above, to: NSScreen.main) == above)
         panel.setFrame(above, display: false)
         precondition(panel.frame == above)
-        let previousOffset = UserDefaults.standard.object(forKey: "sync.offset")
-        defer {
-            if let previousOffset { UserDefaults.standard.set(previousOffset, forKey: "sync.offset") }
-            else { UserDefaults.standard.removeObject(forKey: "sync.offset") }
-        }
         let lrc = "[00:01.000]First\n[00:03.500]Second\n[00:08.000]Third"
         let lines = LyricParser.parse(yrc: "", lrc: lrc, translatedLRC: "[00:01.000]第一句\n[00:03.500]第二句")
         precondition(lines.count == 3 && lines[0].translation == "第一句")

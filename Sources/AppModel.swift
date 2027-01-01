@@ -10,9 +10,6 @@ enum L10n {
     static func string(_ key: String) -> String {
         return bundle.localizedString(forKey: key, value: key, table: nil)
     }
-    static func format(_ key: String, _ args: CVarArg...) -> String {
-        String(format: string(key), arguments: args)
-    }
 }
 
 @MainActor @Observable final class LyricsState {
@@ -97,6 +94,17 @@ struct PlaybackIndicatorFilter {
     private var lyricsVisible = false
     private(set) var playerVisible = false
     private var spectrumVisible = true
+    var spectrumEnabled = UserDefaults.standard.object(forKey: "spectrum.enabled") as? Bool ?? true {
+        didSet {
+            guard spectrumEnabled != oldValue else { return }
+            UserDefaults.standard.set(spectrumEnabled, forKey: "spectrum.enabled")
+            updateWorkload()
+        }
+    }
+
+    var showsSpectrum: Bool {
+        spectrumEnabled && playerVisible && !resourceSaving
+    }
 
     func setSpectrumVisible(_ visible: Bool) {
         guard spectrumVisible != visible else { return }
@@ -120,14 +128,13 @@ struct PlaybackIndicatorFilter {
     private var fallbackGeneration = UUID()
     @ObservationIgnored private var playbackIndicator = PlaybackIndicatorFilter()
     @ObservationIgnored private var pendingIndicator: DispatchWorkItem?
-    @ObservationIgnored private var recentSyncSamples = [[String: Any]]()
     @ObservationIgnored private var latestRemoteSample: RemoteSnapshot?
-    var playingApplicationBundleIdentifier: String? { latestRemoteSample?.bundleIdentifier }
-    private var diagnosticsPath: String? {
+    private(set) var playingApplicationBundleIdentifier: String?
+    private let diagnosticsPath: String? = {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "--diagnostics"), args.indices.contains(i + 1) else { return nil }
         return args[i + 1]
-    }
+    }()
 
     func start() {
         guard !started else { return }
@@ -173,9 +180,10 @@ struct PlaybackIndicatorFilter {
     private func updateWorkload() {
         let showingLyrics = lyricsVisible || playerVisible
         let playing = started && player.isPlaying
-        BeatFlash.shared.configure(beat: playing && showingLyrics && beatEnabled && !resourceSaving,
-                                   spectrum: playing && spectrumVisible && playerVisible && !resourceSaving)
-        if playing && showingLyrics && beatEnabled && !resourceSaving {
+        let beat = playing && showingLyrics && beatEnabled && !resourceSaving
+        let spectrum = playing && spectrumVisible && showsSpectrum
+        BeatFlash.shared.configure(beat: beat, spectrum: spectrum)
+        if beat {
             BeatFlash.shared.beginLyrics(song: player.currentSong?.id ?? "playback")
         }
         guard playing && showingLyrics else {
@@ -208,17 +216,16 @@ struct PlaybackIndicatorFilter {
         updateWorkload()
         lyricTask?.cancel()
     }
-    func reconnect() { connected = false; clearPlayback(); status = "正在连接音乐播放器…"; bridge.start() }
-
     private func clearPlayback() {
         stopFallbackMonitor()
         lyricTask?.cancel()
         latestRemoteSample = nil
+        playingApplicationBundleIdentifier = nil
         player.clear()
         updateWorkload()
         playbackIndicator.notePlaybackCommand()
         updatePlaybackIndicator()
-        lyrics.lyrics = []
+        if !lyrics.lyrics.isEmpty { lyrics.lyrics = [] }
         lyrics.isPureMusic = false
         lyrics.hasNoLyrics = false
         lyrics.sourceStatus = ""
@@ -239,7 +246,7 @@ struct PlaybackIndicatorFilter {
     private func keepPlayerDuringInterruption() -> Bool {
         if fallbackPlayerID != nil { return true }
         guard player.isPlaying, player.currentSong != nil,
-              let id = latestRemoteSample?.bundleIdentifier, SupportedPlayers.contains(id),
+              let id = playingApplicationBundleIdentifier, SupportedPlayers.contains(id),
               !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { return false }
         pendingEmpty?.cancel(); pendingEmpty = nil
         fallbackPlayerID = id
@@ -278,7 +285,7 @@ struct PlaybackIndicatorFilter {
     }
 
     private func receive(_ snapshot: RemoteSnapshot?, origin: PlaybackSampleOrigin) {
-        connected = true
+        if !connected { connected = true }
         guard let snapshot, SupportedPlayers.contains(snapshot.bundleIdentifier),
               let title = snapshot.title, !title.isEmpty else {
             if let id = snapshot?.bundleIdentifier, !SupportedPlayers.contains(id), keepPlayerDuringInterruption() { return }
@@ -297,36 +304,38 @@ struct PlaybackIndicatorFilter {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
             return
         }
-        stopFallbackMonitor()
+        if fallbackPlayerID != nil { stopFallbackMonitor() }
         pendingEmpty?.cancel(); pendingEmpty = nil
         recentPlayer.record(snapshot)
         let previousSong = player.currentSong
         let previous = previousSong?.id
         let oldTime = lyrics.heldLine == nil ? player.estimatedProgress() : lyrics.heldTime
-        latestRemoteSample = snapshot
+        if playingApplicationBundleIdentifier != snapshot.bundleIdentifier {
+            playingApplicationBundleIdentifier = snapshot.bundleIdentifier
+        }
+        if diagnosticsPath != nil { latestRemoteSample = snapshot }
         player.accept(snapshot, origin: origin)
         updateWorkload()
-        if let previousSong, previousSong.name != player.currentSong?.name || previousSong.artist != player.currentSong?.artist {
+        let changedTrack = previousSong?.name != player.currentSong?.name || previousSong?.artist != player.currentSong?.artist
+        if previousSong != nil && changedTrack {
             playbackIndicator.noteTrackSwitch(at: ProcessInfo.processInfo.systemUptime)
         }
         updatePlaybackIndicator()
         FloatingLyricsWindowController.shared.playbackChanged(player.isPlaying)
         if previous != player.currentSong?.id {
-            if previousSong?.name != player.currentSong?.name || previousSong?.artist != player.currentSong?.artist {
+            if changedTrack {
                 trackTransitionDirection = ProcessInfo.processInfo.systemUptime - lastTrackCommandTime < 8 ? pendingTrackDirection : 1
                 lastTrackCommandTime = -Double.infinity
             }
-            let changedTrack = previousSong != nil && (previousSong?.name != player.currentSong?.name || previousSong?.artist != player.currentSong?.artist)
             let oldLine: LyricLine?
-            if changedTrack {
+            if previousSong != nil && changedTrack {
                 let oldID = lyrics.timeline.position(at: oldTime).highlightedLyricID
                 oldLine = lyrics.timeline.index(for: oldID).map { lyrics.lyrics[$0] } ?? lyrics.heldLine
             } else {
                 oldLine = nil
             }
             reloadLyrics(holding: oldLine, heldTime: oldTime)
-        }
-        else if !lyrics.lyrics.isEmpty || lyrics.isPureMusic {
+        } else if !lyrics.lyrics.isEmpty || lyrics.isPureMusic {
             let nextStatus = lyrics.sourceStatus.isEmpty ? (lyrics.isPureMusic ? "纯音乐" : "歌词已同步") : lyrics.sourceStatus
             if status != nextStatus { status = nextStatus }
         }
@@ -416,7 +425,7 @@ struct PlaybackIndicatorFilter {
     func reloadLyrics(refresh: Bool = false, holding: LyricLine? = nil, heldTime: TimeInterval = 0) {
         lyricTask?.cancel()
         guard let song = player.currentSong else { return }
-        lyrics.lyrics = []
+        if !lyrics.lyrics.isEmpty { lyrics.lyrics = [] }
         lyrics.isPureMusic = false
         lyrics.hasNoLyrics = false
         lyrics.sourceStatus = ""
@@ -451,7 +460,8 @@ struct PlaybackIndicatorFilter {
                 }
                 try Task.checkCancellation()
                 guard let self, self.player.currentSong?.id == song.id else { return }
-                self.lyrics.lyrics = LyricsQuality.displayLines(result.lines)
+                let displayed = LyricsQuality.displayLines(result.lines)
+                if displayed != self.lyrics.lyrics { self.lyrics.lyrics = displayed }
                 self.lyrics.heldLine = nil
                 self.lyrics.isPureMusic = result.pureMusic
                 self.lyrics.hasNoLyrics = result.lines.isEmpty && !result.pureMusic
@@ -497,37 +507,7 @@ struct PlaybackIndicatorFilter {
         }
     }
 
-    func recordSyncIssue() {
-        let now = Date()
-        let folder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Flowflow", isDirectory: true)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
-        let url = folder.appendingPathComponent("错位现场-\(formatter.string(from: now)).json")
-        let report: [String: Any] = [
-            "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            "markedAt": ISO8601DateFormatter().string(from: now),
-            "current": syncDiagnosticSample(), "recentSamples": recentSyncSamples,
-            "lyricTimeline": lyrics.lyrics.map { ["time": $0.time, "text": $0.text] as [String: Any] }
-        ]
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-            try data.write(to: url, options: .atomic)
-            let alert = NSAlert()
-            alert.messageText = "已记录此刻的同步问题"
-            alert.informativeText = "已保存最近的播放样本、计算进度和歌词来源。不会重新连接或改变播放。\n\n记录位置：\(url.path)"
-            alert.addButton(withTitle: "好")
-            alert.runModal()
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "未能保存同步记录"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-        }
-    }
-
-    private let diagnosticDateFormatter = ISO8601DateFormatter()
+    @ObservationIgnored private lazy var diagnosticDateFormatter = ISO8601DateFormatter()
 
     private func syncDiagnosticSample() -> [String: Any] {
         let progress = player.estimatedProgress()
@@ -548,10 +528,8 @@ struct PlaybackIndicatorFilter {
     }
 
     private func writeDiagnostics() {
-        let json = syncDiagnosticSample()
-        recentSyncSamples.append(json)
-        if recentSyncSamples.count > 180 { recentSyncSamples.removeFirst(recentSyncSamples.count - 180) }
         guard let path = diagnosticsPath else { return }
+        let json = syncDiagnosticSample()
         if let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
